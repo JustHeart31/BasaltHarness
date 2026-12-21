@@ -16,6 +16,8 @@ from basalt_harness.hooks import (
     OutputFormatPostToolHook,
     PermissionPreToolHook,
 )
+from basalt_harness.memory.manager import MemoryManager, resolve_memory_slash_command
+from basalt_harness.memory.store import MarkdownMemoryStore
 from basalt_harness.models.openai_compat import ModelError, OpenAICompatModel
 from basalt_harness.skills import SkillLoader, resolve_skill_slash_command
 from basalt_harness.todo import TodoStopHook, TodoStore
@@ -76,6 +78,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="技能目录（可重复指定）；未指定时自动探测工作区下的 skills/ 目录。",
     )
     parser.add_argument(
+        "--memory-dir",
+        type=Path,
+        default=None,
+        help="覆盖工作区长期记忆目录（默认 <workspace>/.basalt/memory）。",
+    )
+    parser.add_argument(
+        "--no-memory",
+        action="store_true",
+        help="禁用本次会话的跨会话长期记忆。",
+    )
+    parser.add_argument(
         "--color",
         choices=("auto", "always", "never"),
         default="auto",
@@ -125,6 +138,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         else None
     )
 
+    memory_manager: MemoryManager | None = None
+    if not args.no_memory:
+        user_memory_dir = Path.home() / ".config" / "basalt-harness" / "memory"
+        workspace_memory_dir = (
+            args.memory_dir.expanduser().resolve()
+            if args.memory_dir is not None
+            else workspace / ".basalt" / "memory"
+        )
+        memory_store = MarkdownMemoryStore(
+            user_dir=user_memory_dir,
+            workspace_dir=workspace_memory_dir,
+        )
+        memory_manager = MemoryManager(store=memory_store)
+
     hooks = HookRegistry(
         pre_tool=[PermissionPreToolHook()],
         post_tool=[OutputFormatPostToolHook()],
@@ -135,6 +162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         hooks=hooks,
         todo_store=todo_store,
         skill_loader=active_skill_loader,
+        memory_manager=memory_manager,
     )
     compactor = ContextCompactor(CompactionConfig(transcript_dir=workspace / ".transcripts"))
     agent = BasaltAgent(
@@ -145,12 +173,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         tool_handler=tool_handler,
         skill_loader=active_skill_loader,
+        memory_manager=memory_manager,
         event_handler=display,
         compactor=compactor,
         max_steps=args.max_steps,
     )
 
     if args.prompt:
+        memory_resolution = resolve_memory_slash_command(args.prompt, memory_manager)
+        if memory_resolution.action == "local_reply":
+            if memory_resolution.is_error:
+                display.render_error(memory_resolution.text)
+            else:
+                display.render_info(memory_resolution.text)
+            return 1 if memory_resolution.is_error else 0
+
         resolution = resolve_skill_slash_command(args.prompt, active_skill_loader)
         if resolution.action == "local_reply":
             if resolution.is_error:
@@ -176,11 +213,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         importlib.import_module("readline")
 
     skill_count = len(active_skill_loader.list_skills()) if active_skill_loader is not None else 0
+    memory_count = len(memory_manager.list_records()) if memory_manager is not None else 0
     display.render_banner(
         model_name=model.model,
         workspace=workspace,
         skill_count=skill_count,
         tool_count=len(tool_handler.names),
+        memory_count=memory_count,
     )
 
     turns = 0
@@ -228,6 +267,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             continue
         if lowered == "/clear":
             display.clear_screen()
+            continue
+
+        memory_resolution = resolve_memory_slash_command(user_input, memory_manager)
+        if memory_resolution.action == "local_reply":
+            if memory_resolution.is_error:
+                display.render_error(memory_resolution.text)
+            else:
+                if (
+                    memory_manager is not None
+                    and memory_resolution.saved_record is not None
+                    and memory_resolution.saved_record.pinned
+                ):
+                    agent.context_manager.pin_constraint(
+                        memory_manager.format_pinned_constraint(memory_resolution.saved_record)
+                    )
+                display.render_info(memory_resolution.text)
             continue
 
         resolution = resolve_skill_slash_command(user_input, active_skill_loader)

@@ -195,6 +195,18 @@ def summarize_tool_call(call: ToolCall, *, max_len: int = 72) -> str:
     elif name == "load_skill":
         detail = str(args.get("skill_id") or "")
         label = "LoadSkill"
+    elif name == "memory_search":
+        detail = str(args.get("query") or "")
+        label = "MemorySearch"
+    elif name == "memory_read":
+        detail = str(args.get("memory_id") or "")
+        label = "MemoryRead"
+    elif name == "memory_save":
+        detail = str(args.get("memory_id") or args.get("title") or "")
+        label = "MemorySave"
+    elif name == "memory_delete":
+        detail = str(args.get("memory_id") or "")
+        label = "MemoryDelete"
     else:
         label = name
         detail = ", ".join(f"{k}={v!r}" for k, v in args.items()) if args else call.raw_arguments
@@ -449,6 +461,7 @@ class TerminalDisplay:
         workspace: Path,
         skill_count: int,
         tool_count: int,
+        memory_count: int = 0,
     ) -> None:
         """渲染紧凑的交互模式启动面板。"""
         if self.config.quiet:
@@ -458,8 +471,10 @@ class TerminalDisplay:
         style = self.style
         cwd_text = _shorten_workspace(workspace)
         line1 = f"Basalt v{__version__} · {model_name}"
-        line2 = f"cwd: {cwd_text} · {tool_count} tools · {skill_count} skills"
-        line3 = "/help · /skills · /status · /thinking · /verbose · exit"
+        line2 = (
+            f"cwd: {cwd_text} · {tool_count} tools · {skill_count} skills · {memory_count} memories"
+        )
+        line3 = "/help · /skills · /memory · /status · /thinking · /verbose · exit"
         inner_width = max(len(line1), len(line2), len(line3)) + 2
 
         top = f"╭{'─' * inner_width}╮"
@@ -505,6 +520,9 @@ class TerminalDisplay:
         commands = (
             ("/help", "显示本帮助信息"),
             ("/skills", "查看可用技能（支持 /<skill_id> [任务] 直接触发）"),
+            ("/memory", "查看或搜索长期记忆（支持 search / show）"),
+            ("/remember", "保存一条长期记忆（支持 --user / --pin / --kind）"),
+            ("/forget", "删除指定 ID 的长期记忆（支持 --user / --workspace）"),
             ("/status", "查看当前模型、工作区、累计耗时与 Token 统计"),
             ("/thinking", "切换是否展开模型推理过程（reasoning）"),
             ("/verbose", "切换是否完整展开工具输出"),

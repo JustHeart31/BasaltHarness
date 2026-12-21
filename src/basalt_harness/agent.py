@@ -17,6 +17,7 @@ from basalt_harness.events import (
     ToolCallStartedEvent,
 )
 from basalt_harness.hooks import HookRegistry, StopContext
+from basalt_harness.memory.manager import MemoryManager
 from basalt_harness.protocols import Model, Tool
 from basalt_harness.skills import SkillLoader
 from basalt_harness.tools.handler import ToolHandler
@@ -51,6 +52,7 @@ class BasaltAgent:
         tool_handler: ToolHandler | None = None,
         hooks: HookRegistry | None = None,
         skill_loader: SkillLoader | None = None,
+        memory_manager: MemoryManager | None = None,
         event_handler: EventHandler | None = None,
         context_manager: ContextManager | None = None,
         compactor: ContextPreparer | None = None,
@@ -81,6 +83,7 @@ class BasaltAgent:
         )
         self.hooks = hooks if hooks is not None else self.tool_handler.hooks
         self.skill_loader = skill_loader
+        self.memory_manager = memory_manager
         self.event_handler = event_handler
 
         # 支持直接注入外部 ContextManager，或复用外部 messages / 按配置拼装初始系统提示词
@@ -88,6 +91,7 @@ class BasaltAgent:
             self.context_manager = context_manager
         else:
             combined_prompt: str | None = None
+            pinned: tuple[str, ...] = ()
             if messages is None:
                 prompt_parts: list[str] = []
                 if system_prompt:
@@ -96,12 +100,18 @@ class BasaltAgent:
                     skills_section = skill_loader.render_prompt_section()
                     if skills_section:
                         prompt_parts.append(skills_section)
+                if memory_manager is not None:
+                    memory_section = memory_manager.render_prompt_section()
+                    if memory_section:
+                        prompt_parts.append(memory_section)
+                    pinned = memory_manager.pinned_constraints()
                 if prompt_parts:
                     combined_prompt = "\n\n".join(prompt_parts)
             self.context_manager = ContextManager(
                 system_prompt=combined_prompt,
                 messages=messages,
                 compactor=compactor,
+                pinned_constraints=pinned,
             )
 
     @property

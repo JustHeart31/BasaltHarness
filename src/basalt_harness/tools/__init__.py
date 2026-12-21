@@ -3,6 +3,8 @@
 from pathlib import Path
 
 from basalt_harness.hooks import HookRegistry
+from basalt_harness.memory.manager import MemoryManager
+from basalt_harness.memory.tools import create_memory_tools
 from basalt_harness.protocols import Tool
 from basalt_harness.skills import LoadSkillTool, SkillLoader
 from basalt_harness.todo import TodoStore, TodoWriteTool
@@ -28,8 +30,9 @@ def create_default_tool_handler(
     hooks: HookRegistry | None = None,
     todo_store: TodoStore | None = None,
     skill_loader: SkillLoader | None = None,
+    memory_manager: MemoryManager | None = None,
 ) -> ToolHandler:
-    """构建包含默认核心工具集的 ToolHandler；传入 skill_loader 时额外注册 load_skill。"""
+    """构建包含默认核心工具集的 ToolHandler；按需注册 load_skill 与记忆工具集。"""
     store = todo_store if todo_store is not None else TodoStore()
     tools: list[Tool] = [
         BashTool(cwd=workspace),
@@ -40,6 +43,8 @@ def create_default_tool_handler(
     ]
     if skill_loader is not None:
         tools.append(LoadSkillTool(loader=skill_loader))
+    if memory_manager is not None:
+        tools.extend(create_memory_tools(memory_manager))
 
     return ToolHandler(
         tools=tools,

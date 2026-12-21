@@ -31,6 +31,7 @@ runs/
 logs/
 *.traj.json
 .transcripts/
+.basalt/
 
 # OS & editor files
 .DS_Store

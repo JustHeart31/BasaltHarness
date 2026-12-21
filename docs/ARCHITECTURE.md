@@ -38,7 +38,7 @@ BasaltHarness 是一个智能体运行框架（Agent Harness）。模型可以�
 | [hooks.py](../src/basalt_harness/hooks.py)、[todo.py](../src/basalt_harness/todo.py) | `HookRegistry` 管理执行前、执行后和停止检查。`TodoWriteTool` 与 `TodoStopHook` 共享 `TodoStore`。 |
 | [skills.py](../src/basalt_harness/skills.py) | `SkillLoader` 发现技能并生成提示词索引，支持按需加载正文和本地斜杠命令。 |
 | [context.py](../src/basalt_harness/context.py)、[compaction.py](../src/basalt_harness/compaction.py) | `ContextManager` 管理消息、置顶约束和统计，`ContextCompactor` 负责 CLI 默认的四步压缩。 |
-| [memory/](../src/basalt_harness/memory/) | 提供双阈值压缩、文件化上下文和轨迹指标。跨会话长期记忆仍在规划中。 |
+| [memory/](../src/basalt_harness/memory/) | 提供双阈值压缩、文件化上下文、轨迹指标，以及基于 Markdown 与可插拔检索接口的跨会话长期记忆（`MarkdownMemoryStore`、`KeywordMemoryRetriever`、`MemoryManager`、记忆工具集）。 |
 | [events.py](../src/basalt_harness/events.py)、[display.py](../src/basalt_harness/display.py) | 主循环发出结构化事件，`TerminalDisplay` 订阅并展示运行进度。其他界面可实现 `EventHandler`。 |
 
 ## 上下文与压缩
@@ -58,4 +58,4 @@ BasaltHarness 是一个智能体运行框架（Agent Harness）。模型可以�
 
 ## 后续演进
 
-后续可在现有运行框架上扩展会话恢复、长期记忆、隔离执行环境和子任务调度。当前 Bash 工具在本机运行，权限 Hook 提供规则检查，尚无独立沙箱。
+后续可在现有运行框架上扩展会话恢复、向量化/混合记忆检索（基于 `MemoryRetriever` 协议）、自动记忆沉淀、隔离执行环境和子任务调度。当前 Bash 工具在本机运行，权限 Hook 提供规则检查，尚无独立沙箱。

@@ -1,4 +1,4 @@
-"""短期上下文压缩、CLM 上下文即文件（Context-as-a-File）与轨迹效率指标。"""
+"""短期上下文压缩、CLM 上下文即文件（Context-as-a-File）、轨迹指标与 Markdown 长期记忆。"""
 
 from basalt_harness.memory.clm import (
     CLMConfig,
@@ -7,6 +7,12 @@ from basalt_harness.memory.clm import (
     parse_context_file_to_messages,
     sanitize_openai_messages,
     serialize_messages_to_context_file,
+)
+from basalt_harness.memory.manager import (
+    MemoryManager,
+    SlashMemoryAction,
+    SlashMemoryResolution,
+    resolve_memory_slash_command,
 )
 from basalt_harness.memory.metrics import (
     QWEN3_6_27B_PROFILE,
@@ -18,6 +24,18 @@ from basalt_harness.memory.metrics import (
     compute_prefix_reuse_tokens,
     compute_turn_flops,
 )
+from basalt_harness.memory.store import (
+    KeywordMemoryRetriever,
+    MarkdownMemoryStore,
+    MemoryKind,
+    MemoryRecord,
+    MemoryRetriever,
+    MemoryScope,
+    MemorySearchResult,
+    MemoryStore,
+    contains_secret,
+    slugify_memory_id,
+)
 from basalt_harness.memory.threshold import (
     CompactionSummarizer,
     ExtractiveSummarizer,
@@ -25,6 +43,13 @@ from basalt_harness.memory.threshold import (
     ThresholdCompactionConfig,
     ThresholdCompactionStats,
     ThresholdCompactionTransform,
+)
+from basalt_harness.memory.tools import (
+    MemoryDeleteTool,
+    MemoryReadTool,
+    MemorySaveTool,
+    MemorySearchTool,
+    create_memory_tools,
 )
 
 __all__ = [
@@ -34,8 +59,23 @@ __all__ = [
     "CLMStats",
     "CompactionSummarizer",
     "ExtractiveSummarizer",
+    "KeywordMemoryRetriever",
+    "MarkdownMemoryStore",
+    "MemoryDeleteTool",
+    "MemoryKind",
+    "MemoryManager",
+    "MemoryReadTool",
+    "MemoryRecord",
+    "MemoryRetriever",
+    "MemorySaveTool",
+    "MemoryScope",
+    "MemorySearchResult",
+    "MemorySearchTool",
+    "MemoryStore",
     "ModelFlopProfile",
     "ModelSummarizer",
+    "SlashMemoryAction",
+    "SlashMemoryResolution",
     "ThresholdCompactionConfig",
     "ThresholdCompactionStats",
     "ThresholdCompactionTransform",
@@ -45,7 +85,11 @@ __all__ = [
     "TurnMetrics",
     "compute_prefix_reuse_tokens",
     "compute_turn_flops",
+    "contains_secret",
+    "create_memory_tools",
     "parse_context_file_to_messages",
+    "resolve_memory_slash_command",
     "sanitize_openai_messages",
     "serialize_messages_to_context_file",
+    "slugify_memory_id",
 ]
