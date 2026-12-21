@@ -1,10 +1,12 @@
-"""长期记忆核心数据结构、解耦协议、Markdown 存储与关键词检索实现。"""
+"""长期记忆核心数据结构、三层渐进协议、Markdown/_index.json 存储与检索实现。"""
 
+import contextlib
 import hashlib
 import json
 import os
 import re
-from collections.abc import Sequence
+import shutil
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,16 +14,36 @@ from typing import Literal, Protocol, TypeAlias
 
 MemoryScope: TypeAlias = Literal["user", "workspace"]
 MemoryKind: TypeAlias = Literal["preference", "rule", "fact", "experience"]
+MemoryMatchLayer: TypeAlias = Literal["l1", "l2"]
 
 VALID_MEMORY_SCOPES: frozenset[str] = frozenset({"user", "workspace"})
 VALID_MEMORY_KINDS: frozenset[str] = frozenset({"preference", "rule", "fact", "experience"})
 
+_INDEX_FILENAME = "_index.json"
+_INDEX_VERSION = 1
+
 _MEMORY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_EXTENSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ASCII_WORD_RE = re.compile(r"[a-z0-9_-]+")
 _ASCII_ALNUM_RE = re.compile(r"[a-z0-9]")
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 
-# 明显凭据与密钥检测规则（防止敏感信息写入长期记忆文件）
+# 从 L2 正文自动抽取 L1 硬线索的规则
+_INLINE_CODE_RE = re.compile(r"`([^`\n]{2,48})`")
+_FILE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_/-])"
+    r"([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\."
+    r"(?:py|md|json|toml|sh|yaml|yml|txt|ts|js|sql|patch|log))"
+    r"(?![A-Za-z0-9_/-])",
+    re.IGNORECASE,
+)
+_HEADING_RE = re.compile(r"^#{1,4}\s+(.+?)\s*#*$", re.MULTILINE)
+_CAMEL_IDENT_RE = re.compile(
+    r"\b(?:[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+|[a-z]+(?:[A-Z][a-z0-9]+)+)\b"
+)
+_SNAKE_IDENT_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b")
+
+# 明显凭据与密钥检测规则（防止敏感信息写入长期记忆文件或扩展附件）
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
@@ -36,8 +58,26 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 @dataclass(frozen=True, slots=True)
+class MemoryMeta:
+    """L1 轻量记忆元数据（常驻目录与检索索引，不携带正文与 L3 附件内容）。"""
+
+    id: str
+    title: str
+    kind: MemoryKind
+    scope: MemoryScope
+    summary: str = ""
+    tags: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = ()
+    pinned: bool = False
+    created_at: str = ""
+    updated_at: str = ""
+    extensions: tuple[str, ...] = ()
+    path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class MemoryRecord:
-    """单条长期记忆记录（支持双作用域、分类、标签与置顶标记）。"""
+    """单条完整记忆记录（L1 元数据 + L2 核心正文，附带 L3 扩展清单）。"""
 
     id: str
     title: str
@@ -46,22 +86,51 @@ class MemoryRecord:
     content: str
     summary: str = ""
     tags: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = ()
     pinned: bool = False
     created_at: str = ""
     updated_at: str = ""
+    extensions: tuple[str, ...] = ()
     path: Path | None = None
+
+    def to_meta(self) -> MemoryMeta:
+        """投影为仅含 L1 字段的 MemoryMeta。"""
+        return MemoryMeta(
+            id=self.id,
+            title=self.title,
+            kind=self.kind,
+            scope=self.scope,
+            summary=self.summary,
+            tags=self.tags,
+            keywords=self.keywords,
+            pinned=self.pinned,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+            extensions=self.extensions,
+            path=self.path,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class MemorySearchResult:
-    """记忆检索命中条目及相关性分数。"""
+    """记忆检索命中条目、相关性分数与命中层级。"""
 
-    record: MemoryRecord
+    meta: MemoryMeta
     score: float
+    matched_layer: MemoryMatchLayer = "l1"
 
 
 class MemoryStore(Protocol):
-    """长期记忆存储协议：隔离持久化后端（Markdown 文件 / 数据库 / 远程服务）。"""
+    """长期记忆存储协议：支持 L1 元数据索引、L2 核心正文与 L3 扩展附件。"""
+
+    def list_metas(
+        self,
+        *,
+        scope: MemoryScope | None = None,
+        kind: MemoryKind | None = None,
+    ) -> tuple[MemoryMeta, ...]:
+        """列出满足可选过滤条件的 L1 元数据（尽量不读取正文）。"""
+        ...
 
     def list_records(
         self,
@@ -69,7 +138,7 @@ class MemoryStore(Protocol):
         scope: MemoryScope | None = None,
         kind: MemoryKind | None = None,
     ) -> tuple[MemoryRecord, ...]:
-        """列出满足可选作用域与类型过滤条件的记忆记录。"""
+        """列出满足可选作用域与类型过滤条件的完整 L1+L2 记录。"""
         ...
 
     def get(
@@ -78,11 +147,16 @@ class MemoryStore(Protocol):
         *,
         scope: MemoryScope | None = None,
     ) -> MemoryRecord | None:
-        """按 ID 读取单条记忆；未指定 scope 时默认优先返回 workspace 作用域。"""
+        """按 ID 读取单条完整记忆；未指定 scope 时默认优先返回 workspace 作用域。"""
         ...
 
-    def save(self, record: MemoryRecord) -> MemoryRecord:
-        """新增或覆盖保存一条记忆记录，返回落盘后的完整记录。"""
+    def save(
+        self,
+        record: MemoryRecord,
+        *,
+        extensions: Mapping[str, str] | None = None,
+    ) -> MemoryRecord:
+        """新增或覆盖保存一条记忆记录（及可选 L3 扩展文件），返回落盘后的完整记录。"""
         ...
 
     def delete(
@@ -91,15 +165,55 @@ class MemoryStore(Protocol):
         *,
         scope: MemoryScope | None = None,
     ) -> bool:
-        """按 ID 删除记忆记录；成功删除返回 True，不存在返回 False。"""
+        """按 ID 删除记忆记录及其 L3 扩展目录；成功删除返回 True，不存在返回 False。"""
+        ...
+
+    def list_extensions(
+        self,
+        memory_id: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> tuple[str, ...]:
+        """列出指定记忆下已存储的 L3 扩展文件名。"""
+        ...
+
+    def read_extension(
+        self,
+        memory_id: str,
+        extension_name: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> str | None:
+        """按需读取指定记忆的单个 L3 扩展文件内容。"""
+        ...
+
+    def save_extension(
+        self,
+        memory_id: str,
+        extension_name: str,
+        content: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> Path:
+        """向指定记忆写入或覆盖单个 L3 扩展文件。"""
+        ...
+
+    def delete_extension(
+        self,
+        memory_id: str,
+        extension_name: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> bool:
+        """删除指定记忆下的单个 L3 扩展文件。"""
         ...
 
 
 class MemoryRetriever(Protocol):
-    """记忆检索协议：为后续引入 Vector Store 或混合检索预留可插拔接口。"""
+    """记忆检索协议：面向 L1 `MemoryMeta`，为后续引入 Vector Store 预留可插拔接口。"""
 
-    def index(self, record: MemoryRecord) -> None:
-        """将新增或更新的记忆同步写入检索索引。"""
+    def index(self, meta: MemoryMeta) -> None:
+        """将新增或更新的 L1 元数据同步写入检索索引。"""
         ...
 
     def remove(self, memory_id: str, *, scope: MemoryScope) -> None:
@@ -109,11 +223,11 @@ class MemoryRetriever(Protocol):
     def search(
         self,
         query: str,
-        records: Sequence[MemoryRecord],
+        items: Sequence[MemoryMeta],
         *,
         limit: int = 5,
     ) -> tuple[MemorySearchResult, ...]:
-        """在候选记录集中检索与查询最相关的记忆。"""
+        """在 L1 候选元数据集中检索与查询最相关的记忆。"""
         ...
 
 
@@ -123,6 +237,17 @@ def validate_memory_id(memory_id: str) -> str:
     if not _MEMORY_ID_RE.match(cleaned):
         raise ValueError(
             f"Invalid memory_id '{memory_id}': must match ^[a-z0-9][a-z0-9_-]{{0,63}}$."
+        )
+    return cleaned
+
+
+def validate_extension_name(name: str) -> str:
+    """校验 L3 扩展文件名是否合法（仅允许单层安全文件名，禁止路径穿越与隐藏文件）。"""
+    cleaned = name.strip()
+    if not _EXTENSION_NAME_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(
+            f"Invalid extension name '{name}': must be a single safe filename "
+            "matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..'."
         )
     return cleaned
 
@@ -173,6 +298,76 @@ def derive_summary(content: str, *, max_chars: int = 140) -> str:
                 return "…"
             return f"{collapsed[: max_chars - 1]}…"
     return ""
+
+
+def _merge_keywords(*groups: Sequence[str], max_keywords: int = 24) -> tuple[str, ...]:
+    """合并多组关键词并按大小写不敏感去重保序。"""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for raw in group:
+            cleaned = " ".join(raw.splitlines()).strip()
+            if not cleaned or contains_secret(cleaned):
+                continue
+            lowered = cleaned.lower()
+            if lowered in seen:
+                continue
+            seen.add(lowered)
+            merged.append(cleaned)
+            if len(merged) >= max_keywords:
+                return tuple(merged)
+    return tuple(merged)
+
+
+def extract_keywords(content: str, *, max_keywords: int = 20) -> tuple[str, ...]:
+    """从 L2 正文自动抽取高价值硬线索（反引号代码、文件路径、标题与标识符）。"""
+    if max_keywords <= 0:
+        raise ValueError("max_keywords must be positive")
+    if not content.strip():
+        return ()
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        if len(candidates) >= max_keywords:
+            return
+        cleaned = " ".join(raw.splitlines()).strip()
+        if not cleaned or contains_secret(cleaned):
+            return
+        lowered = cleaned.lower()
+        if lowered in seen:
+            return
+        seen.add(lowered)
+        candidates.append(cleaned)
+
+    # 1. 反引号里的命令或符号名
+    for match in _INLINE_CODE_RE.finditer(content):
+        token = match.group(1).strip()
+        if 2 <= len(token) <= 48:
+            _add(token)
+
+    # 2. 文件路径或文件名
+    for match in _FILE_PATH_RE.finditer(content):
+        _add(match.group(1))
+
+    # 3. Markdown 小标题
+    for match in _HEADING_RE.finditer(content):
+        heading = match.group(1).strip()
+        if heading:
+            _add(heading[:40].strip())
+
+    # 4. 驼峰或下划线标识符
+    for match in _CAMEL_IDENT_RE.finditer(content):
+        ident = match.group(0)
+        if 4 <= len(ident) <= 48:
+            _add(ident)
+    for match in _SNAKE_IDENT_RE.finditer(content):
+        ident = match.group(0)
+        if 4 <= len(ident) <= 48:
+            _add(ident)
+
+    return tuple(candidates)
 
 
 def _utc_now_iso() -> str:
@@ -231,7 +426,7 @@ def _unquote_scalar(raw: str) -> str:
 
 
 def _parse_tags(raw: str) -> tuple[str, ...]:
-    """解析 frontmatter 中的 tags 字段（支持 JSON/方括号列表与逗号分隔）。"""
+    """解析 frontmatter 中的 tags/keywords 列表字段（支持 JSON/方括号列表与逗号分隔）。"""
     cleaned = raw.strip()
     if not cleaned:
         return ()
@@ -345,6 +540,7 @@ def _read_record_from_file(file_path: Path, *, default_scope: MemoryScope) -> Me
     )
     summary = _unquote_scalar(meta.get("summary", "")).strip() or derive_summary(content)
     tags = _parse_tags(meta.get("tags", ""))
+    keywords = _parse_tags(meta.get("keywords", ""))
     pinned = _parse_bool(_unquote_scalar(meta.get("pinned", "")))
     created_at = _unquote_scalar(meta.get("created_at", "")).strip()
     updated_at = _unquote_scalar(meta.get("updated_at", "")).strip()
@@ -357,6 +553,7 @@ def _read_record_from_file(file_path: Path, *, default_scope: MemoryScope) -> Me
         content=content,
         summary=summary,
         tags=tags,
+        keywords=keywords,
         pinned=pinned,
         created_at=created_at,
         updated_at=updated_at,
@@ -364,8 +561,119 @@ def _read_record_from_file(file_path: Path, *, default_scope: MemoryScope) -> Me
     )
 
 
+def _scan_extensions_dir(ext_dir: Path) -> tuple[str, ...]:
+    """扫描单条记忆对应的 L3 扩展目录，仅返回有序的非隐藏普通文件名列表。"""
+    if not ext_dir.is_dir():
+        return ()
+    names: list[str] = []
+    try:
+        with os.scandir(ext_dir) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_file():
+                        names.append(entry.name)
+                except OSError:
+                    continue
+    except OSError:
+        return ()
+    names.sort()
+    return tuple(names)
+
+
+def _sort_metas(items: list[MemoryMeta]) -> tuple[MemoryMeta, ...]:
+    """按 pinned > workspace > updated_at 倒序 > id 升序稳定排序 L1 元数据。"""
+    items.sort(key=lambda r: r.id)
+    items.sort(key=lambda r: r.updated_at, reverse=True)
+    items.sort(key=lambda r: 0 if r.scope == "workspace" else 1)
+    items.sort(key=lambda r: not r.pinned)
+    return tuple(items)
+
+
+def _sort_records(items: list[MemoryRecord]) -> tuple[MemoryRecord, ...]:
+    """按 pinned > workspace > updated_at 倒序 > id 升序稳定排序完整记录。"""
+    items.sort(key=lambda r: r.id)
+    items.sort(key=lambda r: r.updated_at, reverse=True)
+    items.sort(key=lambda r: 0 if r.scope == "workspace" else 1)
+    items.sort(key=lambda r: not r.pinned)
+    return tuple(items)
+
+
+def _meta_to_index_entry(meta: MemoryMeta, stamp: tuple[int, int]) -> dict[str, object]:
+    """将 MemoryMeta 与文件指纹序列化为 `_index.json` 条目字典。"""
+    return {
+        "id": meta.id,
+        "title": meta.title,
+        "kind": meta.kind,
+        "scope": meta.scope,
+        "summary": meta.summary,
+        "tags": list(meta.tags),
+        "keywords": list(meta.keywords),
+        "pinned": meta.pinned,
+        "created_at": meta.created_at,
+        "updated_at": meta.updated_at,
+        "extensions": list(meta.extensions),
+        "mtime_ns": stamp[0],
+        "size": stamp[1],
+    }
+
+
+def _index_entry_to_meta(
+    raw: object,
+    *,
+    default_scope: MemoryScope,
+    file_path: Path,
+) -> tuple[tuple[int, int], MemoryMeta] | None:
+    """容错解析单条 `_index.json` 条目为 `(stamp, MemoryMeta)`。"""
+    if not isinstance(raw, dict):
+        return None
+    rec_id = raw.get("id")
+    title = raw.get("title")
+    mtime_ns = raw.get("mtime_ns")
+    size = raw.get("size")
+    if (
+        not isinstance(rec_id, str)
+        or not rec_id.strip()
+        or not isinstance(title, str)
+        or not isinstance(mtime_ns, int)
+        or isinstance(mtime_ns, bool)
+        or not isinstance(size, int)
+        or isinstance(size, bool)
+    ):
+        return None
+
+    raw_tags = raw.get("tags", [])
+    tags = tuple(str(t) for t in raw_tags) if isinstance(raw_tags, list) else ()
+    raw_keywords = raw.get("keywords", [])
+    keywords = tuple(str(k) for k in raw_keywords) if isinstance(raw_keywords, list) else ()
+    raw_exts = raw.get("extensions", [])
+    extensions = tuple(sorted(str(e) for e in raw_exts)) if isinstance(raw_exts, list) else ()
+    raw_scope = str(raw.get("scope") or "").strip().lower()
+    scope: MemoryScope = (
+        "user"
+        if raw_scope == "user"
+        else ("workspace" if raw_scope == "workspace" else default_scope)
+    )
+    meta = MemoryMeta(
+        id=rec_id.strip(),
+        title=title,
+        kind=_narrow_kind(str(raw.get("kind") or "")),
+        scope=scope,
+        summary=str(raw.get("summary") or ""),
+        tags=tags,
+        keywords=keywords,
+        pinned=bool(raw.get("pinned", False)),
+        created_at=str(raw.get("created_at") or ""),
+        updated_at=str(raw.get("updated_at") or ""),
+        extensions=extensions,
+        path=file_path.resolve(),
+    )
+    return ((mtime_ns, size), meta)
+
+
 class MarkdownMemoryStore:
-    """以 Markdown 文件（YAML frontmatter + 正文）为真相源的双作用域记忆存储。"""
+    """以 Markdown（L2）、`_index.json`（L1）与同名子目录（L3）组成的三层记忆存储。"""
 
     def __init__(
         self,
@@ -381,8 +689,10 @@ class MarkdownMemoryStore:
             ),
         }
         self._reject_secrets = reject_secrets
-        # 按文件绝对路径缓存 ((st_mtime_ns, st_size), MemoryRecord)，避免重复读盘与解析
+        # L2 文件级缓存：绝对路径 -> ((st_mtime_ns, st_size), MemoryRecord)
         self._file_cache: dict[Path, tuple[tuple[int, int], MemoryRecord]] = {}
+        # L1 索引缓存：作用域 -> {文件 stem: ((st_mtime_ns, st_size), MemoryMeta)}
+        self._index_cache: dict[MemoryScope, dict[str, tuple[tuple[int, int], MemoryMeta]]] = {}
 
     @property
     def user_dir(self) -> Path | None:
@@ -395,17 +705,81 @@ class MarkdownMemoryStore:
         return self._dirs["workspace"]
 
     def clear_cache(self) -> None:
-        """清空已缓存的记忆记录，下次读取时重新从磁盘加载。"""
+        """清空 L1 索引与 L2 文件的内存缓存（不删除磁盘 `_index.json`）。"""
         self._file_cache.clear()
+        self._index_cache.clear()
 
     def _scope_dir(self, scope: MemoryScope) -> Path | None:
         return self._dirs[scope]
 
     def _evict_scope_missing(self, directory: Path, live_paths: set[Path]) -> None:
-        """清理指定作用域目录下已从磁盘移除的残留缓存项。"""
+        """清理指定作用域目录下已从磁盘移除的 L2 文件缓存项。"""
         for cached_path in list(self._file_cache):
             if cached_path.parent == directory and cached_path not in live_paths:
                 self._file_cache.pop(cached_path, None)
+
+    def _ensure_index_loaded(
+        self,
+        scope: MemoryScope,
+        directory: Path,
+    ) -> dict[str, tuple[tuple[int, int], MemoryMeta]]:
+        """惰性加载指定作用域的 `_index.json` 至内存索引表。"""
+        cached = self._index_cache.get(scope)
+        if cached is not None:
+            return cached
+
+        loaded: dict[str, tuple[tuple[int, int], MemoryMeta]] = {}
+        index_path = directory / _INDEX_FILENAME
+        if index_path.is_file():
+            try:
+                raw_data = json.loads(index_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                raw_data = None
+            if (
+                isinstance(raw_data, dict)
+                and raw_data.get("version") == _INDEX_VERSION
+                and isinstance(raw_data.get("entries"), list)
+            ):
+                for entry in raw_data["entries"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    stem = entry.get("file_stem") or entry.get("id")
+                    if not isinstance(stem, str) or not stem.strip():
+                        continue
+                    stem_clean = stem.strip()
+                    parsed = _index_entry_to_meta(
+                        entry,
+                        default_scope=scope,
+                        file_path=directory / f"{stem_clean}.md",
+                    )
+                    if parsed is not None:
+                        loaded[stem_clean] = parsed
+
+        self._index_cache[scope] = loaded
+        return loaded
+
+    def _write_index_file(
+        self,
+        directory: Path,
+        index_map: dict[str, tuple[tuple[int, int], MemoryMeta]],
+    ) -> None:
+        """将内存 L1 索引表落盘为 `_index.json`。"""
+        if not directory.is_dir():
+            return
+        entries: list[dict[str, object]] = []
+        for stem in sorted(index_map):
+            stamp, meta = index_map[stem]
+            entry = _meta_to_index_entry(meta, stamp)
+            if stem != meta.id:
+                entry["file_stem"] = stem
+            entries.append(entry)
+        payload = {"version": _INDEX_VERSION, "entries": entries}
+        index_path = directory / _INDEX_FILENAME
+        with contextlib.suppress(OSError):
+            index_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
 
     def _load_cached_record(
         self,
@@ -414,7 +788,7 @@ class MarkdownMemoryStore:
         default_scope: MemoryScope,
         stat_result: os.stat_result | None = None,
     ) -> MemoryRecord | None:
-        """按 `(st_mtime_ns, st_size)` 命中内存缓存读取记忆，失效或未命中时回源读盘。"""
+        """按 `(st_mtime_ns, st_size)` 命中 L2 缓存读取记录，失效或未命中时回源读盘。"""
         resolved = file_path.expanduser().resolve()
         if stat_result is None:
             try:
@@ -444,25 +818,46 @@ class MarkdownMemoryStore:
             return (_validate_scope(scope),)
         return ("workspace", "user")
 
-    def list_records(
+    def _resolve_memory_location(
+        self,
+        memory_id: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> tuple[MemoryScope, Path] | None:
+        """按优先级查找存在 `<memory_id>.md` 的作用域及其目录路径。"""
+        validated_id = validate_memory_id(memory_id)
+        for current_scope in self._scopes_to_query(scope):
+            directory = self._scope_dir(current_scope)
+            if directory is None:
+                continue
+            if (directory / f"{validated_id}.md").is_file():
+                return (current_scope, directory)
+        return None
+
+    def list_metas(
         self,
         *,
         scope: MemoryScope | None = None,
         kind: MemoryKind | None = None,
-    ) -> tuple[MemoryRecord, ...]:
-        """读取并排序记忆记录（pinned > workspace > 更新时间倒序 > ID 升序）。"""
+    ) -> tuple[MemoryMeta, ...]:
+        """读取并同步 L1 `_index.json`，未变更的 `.md` 文件零正文读盘。"""
         target_kind = _validate_kind(kind) if kind is not None else None
-        records: list[MemoryRecord] = []
+        metas: list[MemoryMeta] = []
 
         for current_scope in self._scopes_to_query(scope):
             directory = self._scope_dir(current_scope)
             if directory is None:
                 continue
             if not directory.is_dir():
+                self._index_cache.pop(current_scope, None)
                 self._evict_scope_missing(directory, set())
                 continue
 
+            index_map = self._ensure_index_loaded(current_scope, directory)
+            dirty = False
             live_paths: set[Path] = set()
+            live_stems: set[str] = set()
+
             try:
                 with os.scandir(directory) as entries:
                     for entry in entries:
@@ -479,30 +874,82 @@ class MarkdownMemoryStore:
                             stat_result = entry.stat()
                         except OSError:
                             continue
+
+                        stem = Path(name).stem
                         resolved = Path(entry.path).resolve()
-                        record = self._load_cached_record(
-                            resolved,
-                            default_scope=current_scope,
-                            stat_result=stat_result,
-                        )
-                        if record is None:
-                            continue
+                        stamp = (stat_result.st_mtime_ns, stat_result.st_size)
+                        ext_names = _scan_extensions_dir(directory / stem)
+
+                        cached = index_map.get(stem)
+                        if (
+                            cached is not None
+                            and cached[0] == stamp
+                            and cached[1].extensions == ext_names
+                        ):
+                            meta = cached[1]
+                        else:
+                            record = self._load_cached_record(
+                                resolved,
+                                default_scope=current_scope,
+                                stat_result=stat_result,
+                            )
+                            if record is None:
+                                continue
+                            merged_keywords = _merge_keywords(
+                                record.keywords, extract_keywords(record.content)
+                            )
+                            enriched = replace(
+                                record,
+                                keywords=merged_keywords,
+                                extensions=ext_names,
+                            )
+                            self._file_cache[resolved] = (stamp, enriched)
+                            meta = enriched.to_meta()
+                            index_map[stem] = (stamp, meta)
+                            dirty = True
+
                         live_paths.add(resolved)
-                        if target_kind is not None and record.kind != target_kind:
-                            continue
-                        records.append(record)
+                        live_stems.add(stem)
+                        if target_kind is None or meta.kind == target_kind:
+                            metas.append(meta)
             except OSError:
+                self._index_cache.pop(current_scope, None)
                 self._evict_scope_missing(directory, set())
                 continue
 
+            for cached_stem in list(index_map):
+                if cached_stem not in live_stems:
+                    index_map.pop(cached_stem, None)
+                    dirty = True
             self._evict_scope_missing(directory, live_paths)
 
-        # 利用 Python 稳定排序按多级优先级排列：id 升序 -> updated_at 倒序 -> workspace 优先 -> pinned 优先
-        records.sort(key=lambda r: r.id)
-        records.sort(key=lambda r: r.updated_at, reverse=True)
-        records.sort(key=lambda r: 0 if r.scope == "workspace" else 1)
-        records.sort(key=lambda r: not r.pinned)
-        return tuple(records)
+            if dirty:
+                self._write_index_file(directory, index_map)
+
+        return _sort_metas(metas)
+
+    def list_records(
+        self,
+        *,
+        scope: MemoryScope | None = None,
+        kind: MemoryKind | None = None,
+    ) -> tuple[MemoryRecord, ...]:
+        """读取并排序完整 L1+L2 记忆记录（供 `deep=True` 兜底检索或批量导出）。"""
+        records: list[MemoryRecord] = []
+        for meta in self.list_metas(scope=scope, kind=kind):
+            if meta.path is None:
+                continue
+            record = self._load_cached_record(meta.path, default_scope=meta.scope)
+            if record is None:
+                continue
+            records.append(
+                replace(
+                    record,
+                    keywords=meta.keywords,
+                    extensions=meta.extensions,
+                )
+            )
+        return _sort_records(records)
 
     def get(
         self,
@@ -510,7 +957,7 @@ class MarkdownMemoryStore:
         *,
         scope: MemoryScope | None = None,
     ) -> MemoryRecord | None:
-        """按 ID 定位并读取单条记忆；未指定 scope 时 workspace 优先于 user。"""
+        """按 ID 读取单条 L1+L2 记录（含自动关键词与 L3 扩展清单，不读取 L3 正文）。"""
         validated_id = validate_memory_id(memory_id)
         for current_scope in self._scopes_to_query(scope):
             directory = self._scope_dir(current_scope)
@@ -520,13 +967,22 @@ class MarkdownMemoryStore:
             if file_path.is_file():
                 record = self._load_cached_record(file_path, default_scope=current_scope)
                 if record is not None:
-                    return record
+                    ext_names = _scan_extensions_dir(directory / validated_id)
+                    merged_keywords = _merge_keywords(
+                        record.keywords, extract_keywords(record.content)
+                    )
+                    return replace(record, keywords=merged_keywords, extensions=ext_names)
             else:
                 self._file_cache.pop(file_path.resolve(), None)
         return None
 
-    def save(self, record: MemoryRecord) -> MemoryRecord:
-        """校验并落盘单条记忆；同作用域更新时保留原 created_at 并刷新 updated_at。"""
+    def save(
+        self,
+        record: MemoryRecord,
+        *,
+        extensions: Mapping[str, str] | None = None,
+    ) -> MemoryRecord:
+        """校验并落盘单条记忆及可选 L3 扩展文件，同步更新 `_index.json`。"""
         validated_id = validate_memory_id(record.id)
         validated_scope = _validate_scope(record.scope)
         validated_kind = _validate_kind(record.kind)
@@ -543,6 +999,18 @@ class MarkdownMemoryStore:
             contains_secret(title) or contains_secret(summary) or contains_secret(content)
         ):
             raise ValueError("Refusing to save memory containing potential secrets or API keys.")
+
+        validated_extensions: dict[str, str] = {}
+        if extensions is not None:
+            for raw_name, raw_body in extensions.items():
+                ext_name = validate_extension_name(raw_name)
+                if not isinstance(raw_body, str):
+                    raise ValueError(f"Extension '{ext_name}' content must be a string.")
+                if self._reject_secrets and contains_secret(raw_body):
+                    raise ValueError(
+                        f"Refusing to save extension '{ext_name}' containing potential secrets."
+                    )
+                validated_extensions[ext_name] = raw_body
 
         directory = self._scope_dir(validated_scope)
         if directory is None:
@@ -566,6 +1034,15 @@ class MarkdownMemoryStore:
             if existing is not None and existing.created_at:
                 created_at = existing.created_at
 
+        if validated_extensions:
+            ext_dir = directory / validated_id
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            for ext_name, ext_body in validated_extensions.items():
+                (ext_dir / ext_name).write_text(ext_body, encoding="utf-8")
+
+        ext_names = _scan_extensions_dir(directory / validated_id)
+        merged_keywords = _merge_keywords(record.keywords, extract_keywords(content))
+
         saved = replace(
             record,
             id=validated_id,
@@ -575,17 +1052,24 @@ class MarkdownMemoryStore:
             summary=summary,
             content=content,
             tags=tuple(normalized_tags),
+            keywords=merged_keywords,
             created_at=created_at,
             updated_at=now,
+            extensions=ext_names,
             path=resolved_path,
         )
         file_path.write_text(_serialize_record(saved), encoding="utf-8")
+
         try:
             st = resolved_path.stat()
         except OSError:
             self._file_cache.pop(resolved_path, None)
         else:
-            self._file_cache[resolved_path] = ((st.st_mtime_ns, st.st_size), saved)
+            stamp = (st.st_mtime_ns, st.st_size)
+            self._file_cache[resolved_path] = (stamp, saved)
+            index_map = self._ensure_index_loaded(validated_scope, directory)
+            index_map[validated_id] = (stamp, saved.to_meta())
+            self._write_index_file(directory, index_map)
         return saved
 
     def delete(
@@ -594,7 +1078,7 @@ class MarkdownMemoryStore:
         *,
         scope: MemoryScope | None = None,
     ) -> bool:
-        """删除指定记忆；未指定 scope 且双作用域同时存在同名文件时拒绝猜测并抛错。"""
+        """删除指定记忆及其 L3 扩展目录，同步清理 `_index.json` 与缓存。"""
         validated_id = validate_memory_id(memory_id)
         matches: list[tuple[MemoryScope, Path]] = []
         for current_scope in self._scopes_to_query(scope):
@@ -614,9 +1098,143 @@ class MarkdownMemoryStore:
                 "please specify scope explicitly."
             )
 
-        target_path = matches[0][1]
+        target_scope, target_path = matches[0]
+        directory = target_path.parent
         target_path.unlink()
+        ext_dir = directory / validated_id
+        if ext_dir.is_dir():
+            shutil.rmtree(ext_dir)
+
         self._file_cache.pop(target_path.resolve(), None)
+        index_map = self._ensure_index_loaded(target_scope, directory)
+        if index_map.pop(validated_id, None) is not None or (directory / _INDEX_FILENAME).is_file():
+            self._write_index_file(directory, index_map)
+        return True
+
+    def _refresh_index_extensions(
+        self,
+        scope: MemoryScope,
+        directory: Path,
+        memory_id: str,
+    ) -> None:
+        """L3 扩展目录变动后同步刷新 `_index.json` 与内存缓存中的扩展清单。"""
+        file_path = (directory / f"{memory_id}.md").resolve()
+        if not file_path.is_file():
+            return
+        try:
+            st = file_path.stat()
+        except OSError:
+            return
+        stamp = (st.st_mtime_ns, st.st_size)
+        ext_names = _scan_extensions_dir(directory / memory_id)
+
+        cached_file = self._file_cache.get(file_path)
+        if cached_file is not None and cached_file[0] == stamp:
+            updated_record = replace(cached_file[1], extensions=ext_names)
+            self._file_cache[file_path] = (stamp, updated_record)
+            meta = updated_record.to_meta()
+        else:
+            index_map = self._ensure_index_loaded(scope, directory)
+            cached_idx = index_map.get(memory_id)
+            if cached_idx is not None and cached_idx[0] == stamp:
+                meta = replace(cached_idx[1], extensions=ext_names)
+            else:
+                loaded = self._load_cached_record(file_path, default_scope=scope, stat_result=st)
+                if loaded is None:
+                    return
+                merged_keywords = _merge_keywords(loaded.keywords, extract_keywords(loaded.content))
+                enriched = replace(loaded, keywords=merged_keywords, extensions=ext_names)
+                self._file_cache[file_path] = (stamp, enriched)
+                meta = enriched.to_meta()
+
+        index_map = self._ensure_index_loaded(scope, directory)
+        index_map[memory_id] = (stamp, meta)
+        self._write_index_file(directory, index_map)
+
+    def list_extensions(
+        self,
+        memory_id: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> tuple[str, ...]:
+        """列出指定记忆下已存储的 L3 扩展文件名。"""
+        location = self._resolve_memory_location(memory_id, scope=scope)
+        if location is None:
+            return ()
+        _, directory = location
+        return _scan_extensions_dir(directory / validate_memory_id(memory_id))
+
+    def read_extension(
+        self,
+        memory_id: str,
+        extension_name: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> str | None:
+        """按需读取指定记忆的单个 L3 扩展文件内容。"""
+        validated_id = validate_memory_id(memory_id)
+        validated_ext = validate_extension_name(extension_name)
+        location = self._resolve_memory_location(validated_id, scope=scope)
+        if location is None:
+            return None
+        _, directory = location
+        ext_path = directory / validated_id / validated_ext
+        if not ext_path.is_file():
+            return None
+        try:
+            return ext_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def save_extension(
+        self,
+        memory_id: str,
+        extension_name: str,
+        content: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> Path:
+        """向已有记忆写入或覆盖单个 L3 扩展文件，并刷新 `_index.json`。"""
+        validated_id = validate_memory_id(memory_id)
+        validated_ext = validate_extension_name(extension_name)
+        if self._reject_secrets and contains_secret(content):
+            raise ValueError(
+                f"Refusing to save extension '{validated_ext}' containing potential secrets."
+            )
+        location = self._resolve_memory_location(validated_id, scope=scope)
+        if location is None:
+            raise ValueError(f"Memory '{validated_id}' not found.")
+        found_scope, directory = location
+        ext_dir = directory / validated_id
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        ext_path = ext_dir / validated_ext
+        ext_path.write_text(content, encoding="utf-8")
+        self._refresh_index_extensions(found_scope, directory, validated_id)
+        return ext_path.resolve()
+
+    def delete_extension(
+        self,
+        memory_id: str,
+        extension_name: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> bool:
+        """删除指定记忆下的单个 L3 扩展文件；目录清空后自动移除空目录并刷新索引。"""
+        validated_id = validate_memory_id(memory_id)
+        validated_ext = validate_extension_name(extension_name)
+        location = self._resolve_memory_location(validated_id, scope=scope)
+        if location is None:
+            return False
+        found_scope, directory = location
+        ext_dir = directory / validated_id
+        ext_path = ext_dir / validated_ext
+        if not ext_path.is_file():
+            return False
+        ext_path.unlink()
+        if ext_dir.is_dir():
+            with contextlib.suppress(OSError):
+                ext_dir.rmdir()
+        self._refresh_index_extensions(found_scope, directory, validated_id)
         return True
 
 
@@ -644,23 +1262,40 @@ def _tokenize_query(text: str) -> tuple[str, ...]:
     return tuple(tokens)
 
 
-class KeywordMemoryRetriever:
-    """零依赖的关键词加权记忆检索器（支持中英文混合查询与 2-gram 模糊命中）。"""
+def _tie_bonus(meta: MemoryMeta) -> float:
+    """用极小权重在同分时倾向 workspace 与 pinned 记忆。"""
+    return (0.02 if meta.scope == "workspace" else 0.0) + (0.01 if meta.pinned else 0.0)
 
-    def index(self, record: MemoryRecord) -> None:
-        """关键词检索器无持久化索引，保留协议方法供未来替换为 Vector Store。"""
+
+def _sort_search_results(
+    results: list[MemorySearchResult],
+    *,
+    limit: int,
+) -> tuple[MemorySearchResult, ...]:
+    """按得分降序、更新时间倒序、ID 升序稳定排序并截取 Top-K。"""
+    results.sort(key=lambda item: item.meta.id)
+    results.sort(key=lambda item: item.meta.updated_at, reverse=True)
+    results.sort(key=lambda item: item.score, reverse=True)
+    return tuple(results[:limit])
+
+
+class KeywordMemoryRetriever:
+    """基于 L1 元数据（id/title/tags/keywords/summary/extensions）的零依赖检索器。"""
+
+    def index(self, meta: MemoryMeta) -> None:
+        """关键词检索器直接基于 `_index.json`，保留协议方法供未来替换为 Vector Store。"""
 
     def remove(self, memory_id: str, *, scope: MemoryScope) -> None:
-        """关键词检索器无持久化索引，保留协议方法供未来替换为 Vector Store。"""
+        """关键词检索器直接基于 `_index.json`，保留协议方法供未来替换为 Vector Store。"""
 
     def search(
         self,
         query: str,
-        records: Sequence[MemoryRecord],
+        items: Sequence[MemoryMeta],
         *,
         limit: int = 5,
     ) -> tuple[MemorySearchResult, ...]:
-        """按字段权重计算相关性分数并返回 Top-K 命中结果。"""
+        """仅在 L1 元数据字段上计算相关性分数并返回 Top-K 命中结果。"""
         if limit <= 0:
             raise ValueError("limit must be positive")
         cleaned_query = query.strip().lower()
@@ -672,12 +1307,13 @@ class KeywordMemoryRetriever:
             return ()
 
         results: list[MemorySearchResult] = []
-        for record in records:
-            id_text = record.id.lower()
-            title_text = record.title.lower()
-            tags_text = " ".join(record.tags).lower()
-            summary_text = record.summary.lower()
-            content_text = record.content.lower()
+        for meta in items:
+            id_text = meta.id.lower()
+            title_text = meta.title.lower()
+            tags_text = " ".join(meta.tags).lower()
+            keywords_text = " ".join(meta.keywords).lower()
+            summary_text = meta.summary.lower()
+            ext_text = " ".join(meta.extensions).lower()
 
             raw_score = 0.0
             for token in tokens:
@@ -687,33 +1323,75 @@ class KeywordMemoryRetriever:
                     raw_score += 3.0
                 if token in tags_text:
                     raw_score += 3.0
+                if token in keywords_text:
+                    raw_score += 2.5
                 if token in summary_text:
                     raw_score += 2.0
-                if token in content_text:
-                    raw_score += 1.0
+                if token in ext_text:
+                    raw_score += 1.5
 
-            # 完整查询短语命中时额外加分，区分精确匹配与零散命中
             if cleaned_query in id_text:
                 raw_score += 4.0
             if cleaned_query in title_text:
                 raw_score += 3.0
             if cleaned_query in tags_text:
                 raw_score += 2.5
+            if cleaned_query in keywords_text:
+                raw_score += 2.0
             if cleaned_query in summary_text:
                 raw_score += 2.0
-            if cleaned_query in content_text:
+            if cleaned_query in ext_text:
                 raw_score += 1.5
 
             if raw_score <= 0.0:
                 continue
 
-            # 用极小权重在同分时倾向 workspace 与 pinned 记录
-            tie_bonus = (0.02 if record.scope == "workspace" else 0.0) + (
-                0.01 if record.pinned else 0.0
+            results.append(
+                MemorySearchResult(
+                    meta=meta,
+                    score=round(raw_score + _tie_bonus(meta), 4),
+                    matched_layer="l1",
+                )
             )
-            results.append(MemorySearchResult(record=record, score=round(raw_score + tie_bonus, 4)))
 
-        results.sort(key=lambda item: item.record.id)
-        results.sort(key=lambda item: item.record.updated_at, reverse=True)
-        results.sort(key=lambda item: item.score, reverse=True)
-        return tuple(results[:limit])
+        return _sort_search_results(results, limit=limit)
+
+
+def search_records_deep(
+    query: str,
+    records: Sequence[MemoryRecord],
+    *,
+    limit: int = 5,
+) -> tuple[MemorySearchResult, ...]:
+    """L2 正文兜底检索：仅在 `deep=True` 时对完整 `content` 执行词元与子串匹配。"""
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    cleaned_query = query.strip().lower()
+    if not cleaned_query:
+        return ()
+
+    tokens = _tokenize_query(cleaned_query)
+    if not tokens:
+        return ()
+
+    results: list[MemorySearchResult] = []
+    for record in records:
+        content_text = record.content.lower()
+        raw_score = 0.0
+        for token in tokens:
+            if token in content_text:
+                raw_score += 1.0
+        if cleaned_query in content_text:
+            raw_score += 1.5
+        if raw_score <= 0.0:
+            continue
+        meta = record.to_meta()
+        results.append(
+            MemorySearchResult(
+                meta=meta,
+                score=round(raw_score + _tie_bonus(meta), 4),
+                matched_layer="l2",
+            )
+        )
+
+    return _sort_search_results(results, limit=limit)

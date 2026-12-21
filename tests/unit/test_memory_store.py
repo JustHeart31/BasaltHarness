@@ -1,4 +1,4 @@
-"""长期记忆模块（MarkdownMemoryStore、KeywordMemoryRetriever、MemoryManager、工具与 CLI）离线测试。"""
+"""三层渐进式长期记忆（L1 _index.json / L2 Markdown / L3 扩展目录）离线单元测试。"""
 
 import re
 import time
@@ -14,6 +14,7 @@ from basalt_harness import (
     KeywordMemoryRetriever,
     MarkdownMemoryStore,
     MemoryManager,
+    MemoryMeta,
     MemoryRecord,
     MemoryScope,
     MemorySearchResult,
@@ -23,8 +24,10 @@ from basalt_harness import (
     contains_secret,
     create_default_tool_handler,
     create_memory_tools,
+    extract_keywords,
     resolve_memory_slash_command,
     slugify_memory_id,
+    validate_extension_name,
 )
 from basalt_harness.display import summarize_tool_call
 from basalt_harness.models.openai_compat import OpenAICompatModel
@@ -34,9 +37,15 @@ from basalt_harness.types import Message, ToolSchema
 class _StubModel:
     """确定性离线 Fake 模型：按预设队列返回响应并记录收到的消息。"""
 
-    def __init__(self, responses: list[ModelResponse]) -> None:
+    def __init__(
+        self,
+        responses: list[ModelResponse],
+        *,
+        summary_content: str | None = None,
+    ) -> None:
         self.model = "fake-memory-model"
         self._responses = list(responses)
+        self._summary_content = summary_content
         self.calls: list[list[Message]] = []
         self.tool_names: list[list[str]] = []
 
@@ -45,21 +54,23 @@ class _StubModel:
         messages: Sequence[Message],
         tools: Sequence[ToolSchema] = (),
     ) -> ModelResponse:
+        if not tools and self._summary_content is not None:
+            return ModelResponse(content=self._summary_content)
         self.calls.append([dict(m) for m in messages])
         self.tool_names.append([t.name for t in tools])
         return self._responses.pop(0)
 
 
 class _RecordingRetriever:
-    """用于验证 MemoryRetriever 协议解耦钩子的 Fake 检索器。"""
+    """用于验证面向 L1 MemoryMeta 的 MemoryRetriever 协议钩子的 Fake 检索器。"""
 
     def __init__(self) -> None:
         self.indexed: list[str] = []
         self.removed: list[tuple[str, MemoryScope]] = []
         self.searched: list[tuple[str, int]] = []
 
-    def index(self, record: MemoryRecord) -> None:
-        self.indexed.append(record.id)
+    def index(self, meta: MemoryMeta) -> None:
+        self.indexed.append(meta.id)
 
     def remove(self, memory_id: str, *, scope: MemoryScope) -> None:
         self.removed.append((memory_id, scope))
@@ -67,12 +78,14 @@ class _RecordingRetriever:
     def search(
         self,
         query: str,
-        records: Sequence[MemoryRecord],
+        items: Sequence[MemoryMeta],
         *,
         limit: int = 5,
     ) -> tuple[MemorySearchResult, ...]:
         self.searched.append((query, limit))
-        return tuple(MemorySearchResult(record=r, score=1.0) for r in records[:limit])
+        return tuple(
+            MemorySearchResult(meta=meta, score=1.0, matched_layer="l1") for meta in items[:limit]
+        )
 
 
 def test_slugify_memory_id_handles_english_chinese_and_mixed_titles() -> None:
@@ -99,6 +112,23 @@ def test_slugify_memory_id_handles_english_chinese_and_mixed_titles() -> None:
         slugify_memory_id("   ")
 
 
+def test_extract_keywords_captures_code_paths_headings_and_identifiers() -> None:
+    """extract_keywords 应从 L2 正文自动提取反引号代码、路径、小标题与标识符，并跳过密钥。"""
+    body = (
+        "## Debug Checklist\n"
+        "Run `pytest -v` when editing src/basalt_harness/context.py.\n"
+        "Check ContextManager and st_mtime_ns behavior.\n"
+        "Do not leak `sk-1234567890abcdefghijklmnop`."
+    )
+    kws = extract_keywords(body)
+    assert "pytest -v" in kws
+    assert "src/basalt_harness/context.py" in kws
+    assert "Debug Checklist" in kws
+    assert "ContextManager" in kws
+    assert "st_mtime_ns" in kws
+    assert not any(contains_secret(kw) for kw in kws)
+
+
 def test_markdown_store_lazy_dirs_roundtrip_update_and_handwritten_fallback(
     tmp_path: Path,
 ) -> None:
@@ -107,7 +137,7 @@ def test_markdown_store_lazy_dirs_roundtrip_update_and_handwritten_fallback(
     ws_dir = tmp_path / "ws_mem"
     store = MarkdownMemoryStore(user_dir=user_dir, workspace_dir=ws_dir)
 
-    # 构造与空查询不得提前创建目录
+    assert store.list_metas() == ()
     assert store.list_records() == ()
     assert not user_dir.exists()
     assert not ws_dir.exists()
@@ -124,11 +154,11 @@ def test_markdown_store_lazy_dirs_roundtrip_update_and_handwritten_fallback(
         )
     )
     assert ws_dir.is_dir()
+    assert (ws_dir / "_index.json").is_file()
     assert not user_dir.exists()
     assert first.path is not None and first.path.is_file()
     assert first.created_at and first.updated_at
 
-    # 更新同 ID 时保留 created_at 并刷新 updated_at
     time.sleep(1.05)
     updated = store.save(
         MemoryRecord(
@@ -159,8 +189,7 @@ def test_markdown_store_lazy_dirs_roundtrip_update_and_handwritten_fallback(
     (user_dir / ".hidden.md").write_text("Ignore me", encoding="utf-8")
 
     all_records = store.list_records()
-    ids = [r.id for r in all_records]
-    assert ids == ["no-commit", "plain-note"]
+    assert [r.id for r in all_records] == ["no-commit", "plain-note"]
     plain = store.get("plain-note", scope="user")
     assert plain is not None
     assert plain.title == "Prefer concise replies"
@@ -177,6 +206,10 @@ def test_markdown_store_security_priority_and_delete_ambiguity(tmp_path: Path) -
     for bad_id in ("../escape", "a/b", "a\\b", "has space", "UpperCase", ""):
         with pytest.raises(ValueError, match="Invalid memory_id"):
             store.get(bad_id)
+
+    for bad_ext in ("../secret.txt", "sub/a.txt", "a\\b.txt", ".hidden", ""):
+        with pytest.raises(ValueError, match="Invalid extension name"):
+            validate_extension_name(bad_ext)
 
     secret_samples = (
         "sk-1234567890abcdefghijklmnop",
@@ -198,6 +231,20 @@ def test_markdown_store_security_priority_and_delete_ambiguity(tmp_path: Path) -
                     content=sample,
                 )
             )
+    assert not ws_dir.exists()
+
+    # L3 扩展密钥拦截
+    with pytest.raises(ValueError, match="secrets"):
+        store.save(
+            MemoryRecord(
+                id="safe-main",
+                title="Safe main",
+                kind="fact",
+                scope="workspace",
+                content="Main body is safe.",
+            ),
+            extensions={"leak.txt": "OPENAI_API_KEY=my-secret-value-123"},
+        )
     assert not ws_dir.exists()
 
     # 双作用域同名：get 默认优先 workspace；delete 未指定 scope 应抛歧义错误
@@ -227,25 +274,107 @@ def test_markdown_store_security_priority_and_delete_ambiguity(tmp_path: Path) -
 
     assert store.delete("shared-rule", scope="workspace") is True
     assert store.delete("shared-rule", scope="workspace") is False
-    # 只剩 user 一份时，不传 scope 可安全删除
     assert store.delete("shared-rule") is True
     assert store.get("shared-rule") is None
 
 
-def test_keyword_retriever_and_manager_hooks_and_prompt_budget(tmp_path: Path) -> None:
-    """验证中英文关键词检索排序、检索器协议钩子与索引预算截断。"""
+def test_index_json_cold_start_incremental_sync_and_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """验证 _index.json 冷启动零正文读盘、外部变更增量刷新与删索引自动重建。"""
+    import basalt_harness.memory.store as store_module
+
+    read_calls = 0
+    original_read = store_module._read_record_from_file
+
+    def _counting_read(file_path: Path, *, default_scope: MemoryScope) -> MemoryRecord:
+        nonlocal read_calls
+        read_calls += 1
+        return original_read(file_path, default_scope=default_scope)
+
+    monkeypatch.setattr(store_module, "_read_record_from_file", _counting_read)
+
+    ws_dir = tmp_path / "ws_mem"
+    store = MarkdownMemoryStore(user_dir=tmp_path / "user_mem", workspace_dir=ws_dir)
+    manager = MemoryManager(store=store)
+
+    saved = manager.save(
+        memory_id="cached-note",
+        title="Cache note",
+        content="Use `check.sh` before finishing. Handle ContextManager properly.",
+        kind="fact",
+        scope="workspace",
+        extensions={"trace.txt": "line 1\nline 2"},
+    )
+    manager.save(
+        memory_id="second-note",
+        title="Second note",
+        content="Unchanged sibling note.",
+        kind="fact",
+        scope="workspace",
+    )
+    assert saved.path is not None
+    assert read_calls == 0
+
+    # 模拟进程重启：清空内存缓存，冷启动读 L1 目录与搜索均不得打开任何 .md 正文
+    store.clear_cache()
+    metas = store.list_metas()
+    assert {m.id for m in metas} == {"cached-note", "second-note"}
+    hits = manager.search("ContextManager")
+    assert hits and hits[0].meta.id == "cached-note"
+    assert hits[0].matched_layer == "l1"
+    assert read_calls == 0
+
+    # 外部只改写一个 .md：仅重读变更的那一条，另一条继续复用 _index.json
+    saved.path.write_text(
+        "# Cache note\nExternally updated with `ruff_check` extra text.",
+        encoding="utf-8",
+    )
+    hits_updated = manager.search("ruff_check")
+    assert hits_updated and hits_updated[0].meta.id == "cached-note"
+    assert read_calls == 1
+
+    # 外部新增 L3 扩展文件：刷新索引并把新扩展名同步进 L1
+    (ws_dir / "second-note").mkdir(parents=True, exist_ok=True)
+    (ws_dir / "second-note" / "extra.log").write_text("ext log", encoding="utf-8")
+    second_meta = next(m for m in store.list_metas() if m.id == "second-note")
+    assert second_meta.extensions == ("extra.log",)
+    assert read_calls == 2
+
+    # 删除 _index.json 后清空内存缓存：应无缝重建 _index.json
+    index_path = ws_dir / "_index.json"
+    index_path.unlink()
+    store.clear_cache()
+    rebuilt = store.list_metas()
+    assert {m.id for m in rebuilt} == {"cached-note", "second-note"}
+    assert index_path.is_file()
+    assert read_calls == 4
+
+    # 外部删除 .md：list_metas 清理残留缓存与索引
+    saved.path.unlink()
+    assert [m.id for m in store.list_metas()] == ["second-note"]
+    assert saved.path.resolve() not in store._file_cache
+
+
+def test_keyword_retriever_deep_fallback_and_manager_hooks(tmp_path: Path) -> None:
+    """验证 L1 默认检索、自动 keywords 命中、deep=True L2 兜底与检索器协议钩子。"""
     store = MarkdownMemoryStore(user_dir=tmp_path / "u", workspace_dir=tmp_path / "w")
-    retriever = KeywordMemoryRetriever()
-    manager = MemoryManager(store=store, retriever=retriever)
+    manager = MemoryManager(store=store, retriever=KeywordMemoryRetriever())
 
     empty_prompt = manager.render_prompt_section()
-    assert "## Long-Term Memory" in empty_prompt
+    assert "## Long-Term Memory (L1 Index)" in empty_prompt
     assert "(no saved memories yet)" in empty_prompt
 
     manager.save(
         memory_id="offline-tests",
         title="离线单元测试规范",
-        content="所有单元测试必须在离线环境下运行，不依赖网络。",
+        summary="单元测试必须离线运行",
+        content=(
+            "所有单元测试必须在离线环境下运行。\n"
+            "遇到问题时检查 `pytest` 与 src/basalt_harness/cli.py。\n"
+            "隐藏在正文叙述中的冷门暗号是 pineapple。"
+        ),
         kind="rule",
         scope="workspace",
         tags=("pytest", "offline"),
@@ -260,13 +389,25 @@ def test_keyword_retriever_and_manager_hooks_and_prompt_budget(tmp_path: Path) -
         tags=("style",),
     )
 
+    # 中文与自动抽取的硬线索在默认 L1 即可直接命中
     zh_hits = manager.search("离线测试")
-    assert zh_hits and zh_hits[0].record.id == "offline-tests"
+    assert zh_hits and zh_hits[0].meta.id == "offline-tests"
+    assert zh_hits[0].matched_layer == "l1"
+
+    kw_hits = manager.search("src/basalt_harness/cli.py")
+    assert kw_hits and kw_hits[0].meta.id == "offline-tests"
+    assert kw_hits[0].matched_layer == "l1"
+
+    # 仅存在于 L2 普通叙述中的词：默认 L1 不命中，deep=True 兜底命中并标注 l2
+    assert manager.search("pineapple") == ()
+    deep_hits = manager.search("pineapple", deep=True)
+    assert deep_hits and deep_hits[0].meta.id == "offline-tests"
+    assert deep_hits[0].matched_layer == "l2"
 
     en_hits = manager.search("concise style")
-    assert en_hits and en_hits[0].record.id == "reply-style"
-
+    assert en_hits and en_hits[0].meta.id == "reply-style"
     assert manager.search("concise", scope="workspace") == ()
+
     assert len(manager.pinned_constraints()) == 1
     assert "[memory:workspace/offline-tests]" in manager.pinned_constraints()[0]
 
@@ -297,49 +438,93 @@ def test_keyword_retriever_and_manager_hooks_and_prompt_budget(tmp_path: Path) -
     assert fake_retriever.removed == [("vec-item", "workspace")]
 
 
-def test_memory_tools_crud_validation_and_display_summaries(tmp_path: Path) -> None:
-    """验证 4 个记忆工具的正常读写、参数校验、密钥拦截与标题摘要。"""
-    store = MarkdownMemoryStore(user_dir=tmp_path / "u", workspace_dir=tmp_path / "w")
+def test_memory_tools_and_l3_extensions_lifecycle(tmp_path: Path) -> None:
+    """验证 5 个记忆工具、L3 独立读取、扩展增删与删记忆联动清理 L3 目录。"""
+    ws_dir = tmp_path / "w"
+    store = MarkdownMemoryStore(user_dir=tmp_path / "u", workspace_dir=ws_dir)
     manager = MemoryManager(store=store)
     tools = {tool.schema.name: tool for tool in create_memory_tools(manager)}
 
-    assert set(tools) == {"memory_search", "memory_read", "memory_save", "memory_delete"}
+    assert set(tools) == {
+        "memory_search",
+        "memory_read",
+        "memory_read_extension",
+        "memory_save",
+        "memory_delete",
+    }
 
     save_out = tools["memory_save"].execute(
         {
             "memory_id": "check-cmd",
             "title": "Run check script",
-            "content": "Always run ./scripts/check.sh before finishing.",
+            "summary": "Run check script before finishing",
+            "content": "Always run `./scripts/check.sh`. Rare narrative keyword: starfruit.",
             "kind": "rule",
             "scope": "workspace",
             "tags": ["quality", "ci"],
             "pinned": True,
+            "extensions": {
+                "error-trace.txt": "Traceback: sample failure detail",
+                "example.sh": "#!/usr/bin/env bash\n./scripts/check.sh\n",
+            },
         }
     )
     assert "Saved memory 'check-cmd'" in save_out
     assert "pinned=True" in save_out
+    assert "error-trace.txt" in save_out
 
     # 非法参数与密钥拦截
     assert "Error:" in tools["memory_save"].execute({"title": "", "content": "x"})
     assert "Error:" in tools["memory_save"].execute(
         {"title": "Leak", "content": "sk-1234567890abcdefghijklmnop"}
     )
+    assert "Error:" in tools["memory_save"].execute(
+        {"title": "Bad ext", "content": "ok", "extensions": {"../evil.txt": "boom"}}
+    )
     assert "Error:" in tools["memory_search"].execute({"query": ""})
     assert "Error:" in tools["memory_search"].execute({"query": "check", "limit": 0})
+    assert "Error:" in tools["memory_search"].execute({"query": "check", "deep": "yes"})
     assert "Error:" in tools["memory_read"].execute({"memory_id": "../bad"})
     assert "not found" in tools["memory_read"].execute({"memory_id": "missing"})
 
-    search_out = tools["memory_search"].execute({"query": "check.sh"})
-    assert "check-cmd" in search_out
-    assert "[pinned]" in search_out
+    # 默认 L1 搜索不命中正文冷门词；deep=True 命中并标注 [L2]
+    assert "deep=true" in tools["memory_search"].execute({"query": "starfruit"})
+    deep_out = tools["memory_search"].execute({"query": "starfruit", "deep": True})
+    assert "check-cmd" in deep_out
+    assert "[L2]" in deep_out
+    assert "[ext: error-trace.txt, example.sh]" in deep_out
 
+    # memory_read 只展示 L1+L2 与 L3 扩展清单，不展开 L3 正文
     read_out = tools["memory_read"].execute({"memory_id": "check-cmd"})
-    assert "Always run ./scripts/check.sh before finishing." in read_out
-    assert "tags: quality, ci" in read_out
+    assert "Always run `./scripts/check.sh`" in read_out
+    assert "error-trace.txt" in read_out
+    assert "Traceback: sample failure detail" not in read_out
 
+    # memory_read_extension 按需读取 L3，并对不存在/非法扩展名给出清晰提示
+    ext_out = tools["memory_read_extension"].execute(
+        {"memory_id": "check-cmd", "extension": "error-trace.txt"}
+    )
+    assert "Traceback: sample failure detail" in ext_out
+    missing_ext = tools["memory_read_extension"].execute(
+        {"memory_id": "check-cmd", "extension": "nope.txt"}
+    )
+    assert "Available extensions: error-trace.txt, example.sh" in missing_ext
+    assert "Error:" in tools["memory_read_extension"].execute(
+        {"memory_id": "check-cmd", "extension": "../escape.txt"}
+    )
+
+    # save_extension 与 delete_extension 维护目录和索引
+    manager.save_extension("check-cmd", "notes.md", "Extra note content.")
+    assert "notes.md" in manager.list_extensions("check-cmd")
+    assert manager.delete_extension("check-cmd", "notes.md") is True
+    assert "notes.md" not in manager.list_extensions("check-cmd")
+
+    # 删除记忆时一并清理 L3 扩展目录
+    assert (ws_dir / "check-cmd").is_dir()
     assert "Deleted memory 'check-cmd'" in tools["memory_delete"].execute(
         {"memory_id": "check-cmd"}
     )
+    assert not (ws_dir / "check-cmd").exists()
     assert "not found" in tools["memory_delete"].execute({"memory_id": "check-cmd"})
 
     assert (
@@ -351,31 +536,38 @@ def test_memory_tools_crud_validation_and_display_summaries(tmp_path: Path) -> N
         == "MemoryRead(a)"
     )
     assert (
-        summarize_tool_call(ToolCall(id="3", name="memory_save", arguments={"memory_id": "b"}))
+        summarize_tool_call(
+            ToolCall(
+                id="3",
+                name="memory_read_extension",
+                arguments={"memory_id": "a", "extension": "trace.txt"},
+            )
+        )
+        == "MemoryExt(a/trace.txt)"
+    )
+    assert (
+        summarize_tool_call(ToolCall(id="4", name="memory_save", arguments={"memory_id": "b"}))
         == "MemorySave(b)"
     )
     assert (
-        summarize_tool_call(ToolCall(id="4", name="memory_delete", arguments={"memory_id": "c"}))
+        summarize_tool_call(ToolCall(id="5", name="memory_delete", arguments={"memory_id": "c"}))
         == "MemoryDelete(c)"
     )
 
 
 def test_resolve_memory_slash_commands_and_passthrough(tmp_path: Path) -> None:
-    """验证 /memory、/remember、/forget 解析、禁用态提示与普通路径透传。"""
-    # 普通路径和技能指令必须透传
+    """验证 /memory（含 --deep 与 ext）、/remember、/forget 解析与普通路径透传。"""
     store = MarkdownMemoryStore(user_dir=tmp_path / "u", workspace_dir=tmp_path / "w")
     manager = MemoryManager(store=store)
     assert resolve_memory_slash_command("/home/user/a.py", manager).action == "passthrough"
     assert resolve_memory_slash_command("/skills", manager).action == "passthrough"
     assert resolve_memory_slash_command("hello", manager).action == "passthrough"
 
-    # 禁用记忆时返回明确错误
     disabled = resolve_memory_slash_command("/memory", None)
     assert disabled.action == "local_reply"
     assert disabled.is_error is True
     assert "disabled" in disabled.text
 
-    # /remember 带选项
     res_pin = resolve_memory_slash_command(
         "/remember --user --pin --kind rule 永远用中文回复", manager
     )
@@ -387,28 +579,41 @@ def test_resolve_memory_slash_commands_and_passthrough(tmp_path: Path) -> None:
     assert res_pin.saved_record.pinned is True
     saved_id = res_pin.saved_record.id
 
+    manager.save(
+        memory_id="deep-case",
+        title="Deep note",
+        summary="Short summary",
+        content="Only body holds the word kumquat.",
+        extensions={"detail.txt": "Full L3 detail text"},
+    )
+    assert "try --deep" in resolve_memory_slash_command("/memory search kumquat", manager).text
+    deep_res = resolve_memory_slash_command("/memory search --deep kumquat", manager)
+    assert "deep-case" in deep_res.text
+    assert "[L2]" in deep_res.text
+
+    ext_res = resolve_memory_slash_command("/memory ext deep-case detail.txt", manager)
+    assert ext_res.is_error is False
+    assert "Full L3 detail text" in ext_res.text
+
     res_eq = resolve_memory_slash_command("/remember --kind=fact 项目使用 Python 3.11+", manager)
     assert res_eq.is_error is False
     assert res_eq.saved_record is not None and res_eq.saved_record.kind == "fact"
 
-    res_list = resolve_memory_slash_command("/memory", manager)
-    assert saved_id in res_list.text
-
-    res_search = resolve_memory_slash_command("/memory search 中文回复", manager)
-    assert saved_id in res_search.text
-
-    res_show = resolve_memory_slash_command(f"/memory show {saved_id}", manager)
-    assert "永远用中文回复" in res_show.text
+    assert saved_id in resolve_memory_slash_command("/memory", manager).text
+    assert saved_id in resolve_memory_slash_command("/memory search 中文回复", manager).text
+    assert (
+        "永远用中文回复" in resolve_memory_slash_command(f"/memory show {saved_id}", manager).text
+    )
 
     res_forget = resolve_memory_slash_command(f"/forget --user {saved_id}", manager)
     assert res_forget.is_error is False
     assert "Deleted memory" in res_forget.text
 
 
-def test_agent_loop_persists_memory_across_sessions_and_survives_compaction(
+def test_agent_loop_progressive_three_layer_memory_and_compaction(
     tmp_path: Path,
 ) -> None:
-    """端到端离线验证：会话 1 保存置顶规则，会话 2 自动注入索引与 P0 约束并在压缩后保留。"""
+    """端到端离线验证：会话 1 保存 L1/L2/L3 置顶记忆，会话 2 逐层加载并在压缩后保留 P0 规则。"""
     workspace = tmp_path / "repo"
     workspace.mkdir()
     store = MarkdownMemoryStore(
@@ -417,7 +622,6 @@ def test_agent_loop_persists_memory_across_sessions_and_survives_compaction(
     )
     manager = MemoryManager(store=store)
 
-    # 会话 1：模型主动调用 memory_save 保存置顶规则
     model_1 = _StubModel(
         [
             ModelResponse(
@@ -428,11 +632,13 @@ def test_agent_loop_persists_memory_across_sessions_and_survives_compaction(
                         arguments={
                             "memory_id": "keep-uncommitted",
                             "title": "Keep changes uncommitted",
+                            "summary": "Do not auto commit or push",
                             "content": "Do not run git commit or git push automatically.",
                             "kind": "rule",
                             "scope": "workspace",
                             "tags": ["git"],
                             "pinned": True,
+                            "extensions": {"checklist.txt": "Step 1: inspect git diff"},
                         },
                     ),
                 )
@@ -444,9 +650,10 @@ def test_agent_loop_persists_memory_across_sessions_and_survives_compaction(
     agent_1 = BasaltAgent(model=model_1, tool_handler=handler_1, memory_manager=manager)
     res_1 = agent_1.run("Remember not to commit automatically.")
     assert res_1.content == "Remembered."
-    assert "memory_save" in model_1.tool_names[0]
+    assert "memory_read_extension" in model_1.tool_names[0]
 
-    # 会话 2：新建 BasaltAgent 实例并挂载压缩器，验证目录注入、P0 置顶保留与按需读取
+    # 会话 2：重启清空内存缓存，验证启动只注 L1 目录，随后依次 L1 搜索 -> L2 正文 -> L3 扩展
+    store.clear_cache()
     model_2 = _StubModel(
         [
             ModelResponse(
@@ -455,10 +662,16 @@ def test_agent_loop_persists_memory_across_sessions_and_survives_compaction(
                     ToolCall(
                         id="r1", name="memory_read", arguments={"memory_id": "keep-uncommitted"}
                     ),
+                    ToolCall(
+                        id="e1",
+                        name="memory_read_extension",
+                        arguments={"memory_id": "keep-uncommitted", "extension": "checklist.txt"},
+                    ),
                 )
             ),
-            ModelResponse(content="Confirmed rule."),
-        ]
+            ModelResponse(content="Confirmed rule and checklist."),
+        ],
+        summary_content="Compacted prior turns.",
     )
     compactor = ContextCompactor(
         CompactionConfig(
@@ -474,16 +687,28 @@ def test_agent_loop_persists_memory_across_sessions_and_survives_compaction(
         compactor=compactor,
     )
     system_prompt = str(agent_2.messages[0]["content"])
-    assert "## Long-Term Memory" in system_prompt
+    assert "## Long-Term Memory (L1 Index)" in system_prompt
     assert "keep-uncommitted" in system_prompt
+    assert "[ext: 1]" in system_prompt
+    assert "Step 1: inspect git diff" not in system_prompt
     assert any("keep-uncommitted" in c for c in agent_2.context_manager.pinned_constraints)
 
-    # 塞入长历史触发压缩，验证置顶规则仍保留在模型可见消息中
     agent_2.context_manager.add_user("Old noisy request " * 20)
     res_2 = agent_2.run("Should I commit?")
-    assert res_2.content == "Confirmed rule."
+    assert res_2.content == "Confirmed rule and checklist."
+    assert len(model_2.calls) == 2
     assert any(
         "Keep changes uncommitted" in str(msg.get("content") or "") for msg in model_2.calls[-1]
+    )
+    assert any(
+        "Matches for 'commit' [L1]" in str(msg.get("content") or "") for msg in model_2.calls[-1]
+    )
+    assert any(
+        "Do not run git commit or git push automatically." in str(msg.get("content") or "")
+        for msg in model_2.calls[-1]
+    )
+    assert any(
+        "Step 1: inspect git diff" in str(msg.get("content") or "") for msg in model_2.calls[-1]
     )
 
 
@@ -525,7 +750,6 @@ def test_cli_interactive_memory_commands_and_no_memory_flag(
     assert "Deleted memory 'always-run-offline-tests'" in out
     assert "No saved memories." in out
 
-    # --no-memory 禁用长期记忆工具与斜杠指令
     disabled_model = _StubModel([ModelResponse(content="no mem")])
     monkeypatch.setattr(
         OpenAICompatModel,
@@ -540,75 +764,3 @@ def test_cli_interactive_memory_commands_and_no_memory_flag(
     assert code_run == 0
     assert capsys.readouterr().out == "no mem\n"
     assert "memory_save" not in disabled_model.tool_names[0]
-
-
-def test_markdown_store_memory_cache_hits_write_through_and_external_invalidation(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """验证按 (mtime_ns, size) 内存缓存命中、save 写穿、clear_cache 与外部增删改自动失效。"""
-    import basalt_harness.memory.store as store_module
-
-    read_calls = 0
-    original_read = store_module._read_record_from_file
-
-    def _counting_read(file_path: Path, *, default_scope: MemoryScope) -> MemoryRecord:
-        nonlocal read_calls
-        read_calls += 1
-        return original_read(file_path, default_scope=default_scope)
-
-    monkeypatch.setattr(store_module, "_read_record_from_file", _counting_read)
-
-    ws_dir = tmp_path / "ws_mem"
-    store = MarkdownMemoryStore(user_dir=tmp_path / "user_mem", workspace_dir=ws_dir)
-    manager = MemoryManager(store=store)
-
-    # 1. save() 写穿缓存：后续 list_records / get / search 均不触发磁盘解析
-    saved = manager.save(
-        memory_id="cached-note",
-        title="Cache note",
-        content="Initial cached content.",
-        kind="fact",
-        scope="workspace",
-    )
-    assert saved.path is not None
-    assert read_calls == 0
-
-    assert len(store.list_records()) == 1
-    assert store.get("cached-note") is not None
-    assert len(manager.search("cached")) == 1
-    assert read_calls == 0
-
-    # 2. clear_cache() 后首次读取回源一次，再次读取继续命中缓存
-    store.clear_cache()
-    assert len(store.list_records()) == 1
-    assert read_calls == 1
-    assert len(store.list_records()) == 1
-    assert store.get("cached-note") is not None
-    assert read_calls == 1
-
-    # 3. 外部直接修改文件内容：自动失效并重新读取
-    saved.path.write_text(
-        "# Cache note\nExternally updated content with extra text.", encoding="utf-8"
-    )
-    updated = store.get("cached-note")
-    assert updated is not None
-    assert "Externally updated content" in updated.content
-    assert read_calls == 2
-
-    # 4. 外部新增文件：list_records 只解析新增文件，旧文件继续命中缓存
-    extra_path = ws_dir / "external-extra.md"
-    extra_path.write_text("# Extra note\nAdded outside store.", encoding="utf-8")
-    ids = [r.id for r in store.list_records()]
-    assert set(ids) == {"cached-note", "external-extra"}
-    assert read_calls == 3
-
-    # 5. 外部删除文件：list_records 清理残留缓存；get() 返回 None 且清除缓存项
-    extra_path.unlink()
-    assert [r.id for r in store.list_records()] == ["cached-note"]
-    assert extra_path.resolve() not in store._file_cache
-
-    saved.path.unlink()
-    assert store.get("cached-note") is None
-    assert saved.path.resolve() not in store._file_cache
-    assert store.list_records() == ()

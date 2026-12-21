@@ -28,13 +28,16 @@ from basalt_harness.memory.store import (
     KeywordMemoryRetriever,
     MarkdownMemoryStore,
     MemoryKind,
+    MemoryMeta,
     MemoryRecord,
     MemoryRetriever,
     MemoryScope,
     MemorySearchResult,
     MemoryStore,
     contains_secret,
+    extract_keywords,
     slugify_memory_id,
+    validate_extension_name,
 )
 from basalt_harness.memory.threshold import (
     CompactionSummarizer,
@@ -46,6 +49,7 @@ from basalt_harness.memory.threshold import (
 )
 from basalt_harness.memory.tools import (
     MemoryDeleteTool,
+    MemoryReadExtensionTool,
     MemoryReadTool,
     MemorySaveTool,
     MemorySearchTool,
@@ -64,6 +68,8 @@ __all__ = [
     "MemoryDeleteTool",
     "MemoryKind",
     "MemoryManager",
+    "MemoryMeta",
+    "MemoryReadExtensionTool",
     "MemoryReadTool",
     "MemoryRecord",
     "MemoryRetriever",
@@ -87,9 +93,11 @@ __all__ = [
     "compute_turn_flops",
     "contains_secret",
     "create_memory_tools",
+    "extract_keywords",
     "parse_context_file_to_messages",
     "resolve_memory_slash_command",
     "sanitize_openai_messages",
     "serialize_messages_to_context_file",
     "slugify_memory_id",
+    "validate_extension_name",
 ]

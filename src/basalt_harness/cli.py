@@ -213,7 +213,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         importlib.import_module("readline")
 
     skill_count = len(active_skill_loader.list_skills()) if active_skill_loader is not None else 0
-    memory_count = len(memory_manager.list_records()) if memory_manager is not None else 0
+    memory_count = len(memory_manager.list_metas()) if memory_manager is not None else 0
     display.render_banner(
         model_name=model.model,
         workspace=workspace,

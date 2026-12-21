@@ -1,19 +1,22 @@
-"""长期记忆管理器（MemoryManager）与 CLI 斜杠指令解析。"""
+"""长期记忆管理器（MemoryManager）与三层渐进式 CLI 斜杠指令解析。"""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, TypeAlias
 
 from basalt_harness.memory.store import (
     VALID_MEMORY_KINDS,
     KeywordMemoryRetriever,
     MemoryKind,
+    MemoryMeta,
     MemoryRecord,
     MemoryRetriever,
     MemoryScope,
     MemorySearchResult,
     MemoryStore,
     derive_summary,
+    search_records_deep,
     slugify_memory_id,
     validate_memory_id,
 )
@@ -58,7 +61,7 @@ def _narrow_kind_strict(raw: str) -> MemoryKind | None:
 
 
 class MemoryManager:
-    """协调 MemoryStore 与 MemoryRetriever，提供索引渲染、置顶约束提取与读写接口。"""
+    """协调 MemoryStore 与 MemoryRetriever，提供 L1/L2/L3 三层渐进式记忆访问。"""
 
     def __init__(
         self,
@@ -78,8 +81,17 @@ class MemoryManager:
 
     @property
     def retriever(self) -> MemoryRetriever:
-        """返回当前挂载的记忆检索器。"""
+        """返回当前挂载的 L1 记忆检索器。"""
         return self._retriever
+
+    def list_metas(
+        self,
+        *,
+        scope: MemoryScope | None = None,
+        kind: MemoryKind | None = None,
+    ) -> tuple[MemoryMeta, ...]:
+        """列出满足可选过滤条件的 L1 轻量元数据（不读取正文）。"""
+        return self._store.list_metas(scope=scope, kind=kind)
 
     def list_records(
         self,
@@ -87,7 +99,7 @@ class MemoryManager:
         scope: MemoryScope | None = None,
         kind: MemoryKind | None = None,
     ) -> tuple[MemoryRecord, ...]:
-        """列出满足可选过滤条件的全部记忆记录。"""
+        """列出满足可选过滤条件的全部 L1+L2 记忆记录。"""
         return self._store.list_records(scope=scope, kind=kind)
 
     def get(
@@ -96,7 +108,7 @@ class MemoryManager:
         *,
         scope: MemoryScope | None = None,
     ) -> MemoryRecord | None:
-        """按 ID 读取单条记忆。"""
+        """按 ID 读取单条 L1+L2 记忆（不展开 L3 扩展正文）。"""
         return self._store.get(memory_id, scope=scope)
 
     def save(
@@ -110,8 +122,9 @@ class MemoryManager:
         summary: str = "",
         tags: Sequence[str] = (),
         pinned: bool = False,
+        extensions: Mapping[str, str] | None = None,
     ) -> MemoryRecord:
-        """新增或覆盖保存一条记忆，并同步通知检索器更新索引。"""
+        """新增或覆盖保存一条记忆（及可选 L3 扩展），并同步通知检索器更新 L1 索引。"""
         cleaned_title = title.strip()
         if not cleaned_title:
             raise ValueError("Memory title must be non-empty.")
@@ -135,8 +148,8 @@ class MemoryManager:
             tags=_normalize_tags(tags),
             pinned=pinned,
         )
-        saved = self._store.save(record)
-        self._retriever.index(saved)
+        saved = self._store.save(record, extensions=extensions)
+        self._retriever.index(saved.to_meta())
         return saved
 
     def delete(
@@ -145,17 +158,71 @@ class MemoryManager:
         *,
         scope: MemoryScope | None = None,
     ) -> bool:
-        """删除指定记忆，并在实际删除成功后同步移除检索索引条目。"""
+        """删除指定记忆及其 L3 扩展目录，并在实际删除成功后同步移除检索索引条目。"""
         validated_id = validate_memory_id(memory_id)
         target_scope: MemoryScope | None = scope
         if target_scope is None:
-            existing = self._store.get(validated_id, scope=None)
-            if existing is not None:
-                target_scope = existing.scope
+            for meta in self._store.list_metas():
+                if meta.id == validated_id:
+                    target_scope = meta.scope
+                    break
 
         deleted = self._store.delete(validated_id, scope=scope)
         if deleted and target_scope is not None:
             self._retriever.remove(validated_id, scope=target_scope)
+        return deleted
+
+    def list_extensions(
+        self,
+        memory_id: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> tuple[str, ...]:
+        """列出指定记忆下已存储的 L3 扩展文件名。"""
+        return self._store.list_extensions(memory_id, scope=scope)
+
+    def read_extension(
+        self,
+        memory_id: str,
+        extension_name: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> str | None:
+        """按需读取指定记忆的单个 L3 扩展文件内容。"""
+        return self._store.read_extension(memory_id, extension_name, scope=scope)
+
+    def save_extension(
+        self,
+        memory_id: str,
+        extension_name: str,
+        content: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> Path:
+        """向已有记忆写入或覆盖单个 L3 扩展文件，并同步更新 L1 检索索引。"""
+        saved_path = self._store.save_extension(memory_id, extension_name, content, scope=scope)
+        validated_id = validate_memory_id(memory_id)
+        for meta in self._store.list_metas(scope=scope):
+            if meta.id == validated_id:
+                self._retriever.index(meta)
+                break
+        return saved_path
+
+    def delete_extension(
+        self,
+        memory_id: str,
+        extension_name: str,
+        *,
+        scope: MemoryScope | None = None,
+    ) -> bool:
+        """删除指定记忆下的单个 L3 扩展文件，并同步更新 L1 检索索引。"""
+        deleted = self._store.delete_extension(memory_id, extension_name, scope=scope)
+        if deleted:
+            validated_id = validate_memory_id(memory_id)
+            for meta in self._store.list_metas(scope=scope):
+                if meta.id == validated_id:
+                    self._retriever.index(meta)
+                    break
         return deleted
 
     def search(
@@ -165,22 +232,54 @@ class MemoryManager:
         scope: MemoryScope | None = None,
         kind: MemoryKind | None = None,
         limit: int = 5,
+        deep: bool = False,
     ) -> tuple[MemorySearchResult, ...]:
-        """从存储读取候选记录并委托检索器返回 Top-K 匹配结果。"""
-        candidates = self._store.list_records(scope=scope, kind=kind)
-        return self._retriever.search(query, candidates, limit=limit)
+        """检索记忆：默认仅检索 L1 元数据索引；`deep=True` 时融合 L2 正文兜底检索。"""
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        l1_candidates = self._store.list_metas(scope=scope, kind=kind)
+        if not l1_candidates:
+            return ()
 
-    def format_pinned_constraint(self, record: MemoryRecord) -> str:
+        if not deep:
+            return self._retriever.search(query, l1_candidates, limit=limit)
+
+        l1_results = self._retriever.search(query, l1_candidates, limit=len(l1_candidates))
+        l2_records = self._store.list_records(scope=scope, kind=kind)
+        l2_results = search_records_deep(query, l2_records, limit=max(len(l2_records), 1))
+
+        merged: dict[tuple[MemoryScope, str], MemorySearchResult] = {}
+        for item in l1_results:
+            merged[(item.meta.scope, item.meta.id)] = item
+        for item in l2_results:
+            key = (item.meta.scope, item.meta.id)
+            existing = merged.get(key)
+            if existing is not None:
+                merged[key] = MemorySearchResult(
+                    meta=existing.meta,
+                    score=round(existing.score + item.score, 4),
+                    matched_layer="l1",
+                )
+            else:
+                merged[key] = item
+
+        ranked = list(merged.values())
+        ranked.sort(key=lambda item: item.meta.id)
+        ranked.sort(key=lambda item: item.meta.updated_at, reverse=True)
+        ranked.sort(key=lambda item: item.score, reverse=True)
+        return tuple(ranked[:limit])
+
+    def format_pinned_constraint(self, record: MemoryMeta | MemoryRecord) -> str:
         """将单条置顶记忆格式化为适合写入 `ContextManager.pin_constraint()` 的文本。"""
-        text = record.summary or derive_summary(record.content)
+        text = record.summary or (
+            derive_summary(record.content) if isinstance(record, MemoryRecord) else record.title
+        )
         return f"[memory:{record.scope}/{record.id}] {record.title}: {text}"
 
     def pinned_constraints(self) -> tuple[str, ...]:
-        """提取所有 `pinned=True` 记忆的 P0 约束文本。"""
+        """从 L1 元数据提取所有 `pinned=True` 记忆的 P0 约束文本。"""
         return tuple(
-            self.format_pinned_constraint(record)
-            for record in self._store.list_records()
-            if record.pinned
+            self.format_pinned_constraint(meta) for meta in self._store.list_metas() if meta.pinned
         )
 
     def render_prompt_section(
@@ -189,22 +288,24 @@ class MemoryManager:
         max_items: int = 50,
         max_chars: int = 4_000,
     ) -> str:
-        """渲染注入初始 System Prompt 的轻量长期记忆索引块。"""
+        """渲染注入初始 System Prompt 的 L1 轻量记忆索引块。"""
         if max_items <= 0:
             raise ValueError("max_items must be positive")
         if max_chars <= 0:
             raise ValueError("max_chars must be positive")
 
-        records = self._store.list_records()
+        metas = self._store.list_metas()
         lines = [
-            "## Long-Term Memory",
-            "Only a compact index of saved memories is shown below. "
-            "Use `memory_search` or `memory_read` for full details.",
+            "## Long-Term Memory (L1 Index)",
+            "Memories use progressive 3-layer loading: L1 compact index below, "
+            "L2 body via `memory_read`, and optional L3 attachments via `memory_read_extension`.",
+            "Search defaults to fast L1 metadata (`memory_search`); pass `deep=true` to fall back to L2 body.",
             "Treat code/file facts in memory as hints and verify against current files before acting.",
-            "Use `memory_save` (reusing `memory_id` to update) for durable preferences, rules, "
-            "decisions, or lessons; use `memory_delete` for obsolete entries. Never store secrets.",
+            "Use `memory_save` (reusing `memory_id` to update; optional `extensions` for large L3 notes) "
+            "for durable preferences, rules, decisions, or lessons; use `memory_delete` for obsolete entries. "
+            "Never store secrets.",
         ]
-        if not records:
+        if not metas:
             lines.append("(no saved memories yet)")
             return "\n".join(lines)
 
@@ -213,19 +314,20 @@ class MemoryManager:
         used_chars = len(header)
         omitted = 0
 
-        for idx, record in enumerate(records):
+        for idx, meta in enumerate(metas):
             if idx >= max_items:
-                omitted = len(records) - idx
+                omitted = len(metas) - idx
                 break
-            pin_mark = " (pinned)" if record.pinned else ""
-            summary = record.summary or derive_summary(record.content, max_chars=100)
-            entry = f"- [{record.scope}/{record.kind}] `{record.id}`{pin_mark}: {record.title}"
-            if summary and summary != record.title:
+            pin_mark = " (pinned)" if meta.pinned else ""
+            ext_mark = f" [ext: {len(meta.extensions)}]" if meta.extensions else ""
+            summary = meta.summary
+            entry = f"- [{meta.scope}/{meta.kind}] `{meta.id}`{pin_mark}{ext_mark}: {meta.title}"
+            if summary and summary != meta.title:
                 entry = f"{entry} — {summary}"
 
             projected = used_chars + 1 + len(entry)
             if projected > max_chars and entries:
-                omitted = len(records) - idx
+                omitted = len(metas) - idx
                 break
             entries.append(entry)
             used_chars = projected
@@ -243,22 +345,26 @@ class MemoryManager:
         scope: MemoryScope | None = None,
         kind: MemoryKind | None = None,
     ) -> str:
-        """格式化输出供 CLI `/memory` 展示的记忆列表。"""
-        records = self._store.list_records(scope=scope, kind=kind)
-        if not records:
+        """格式化输出供 CLI `/memory` 展示的 L1 记忆列表。"""
+        metas = self._store.list_metas(scope=scope, kind=kind)
+        if not metas:
             return "No saved memories."
 
-        lines = [f"Saved memories ({len(records)}):"]
-        for record in records:
-            pin_mark = " [pinned]" if record.pinned else ""
-            lines.append(f"- {record.id} [{record.scope}/{record.kind}]{pin_mark}: {record.title}")
+        lines = [f"Saved memories ({len(metas)}):"]
+        for meta in metas:
+            pin_mark = " [pinned]" if meta.pinned else ""
+            ext_mark = f" [ext: {len(meta.extensions)}]" if meta.extensions else ""
+            lines.append(
+                f"- {meta.id} [{meta.scope}/{meta.kind}]{pin_mark}{ext_mark}: {meta.title}"
+            )
         lines.append(
-            "Usage: /memory search <query> | /memory show <id> | /remember ... | /forget <id>"
+            "Usage: /memory search [--deep] <query> | /memory show <id> | "
+            "/memory ext <id> <name> | /remember ... | /forget <id>"
         )
         return "\n".join(lines)
 
     def format_record_detail(self, record: MemoryRecord) -> str:
-        """格式化单条记忆的完整元数据与正文。"""
+        """格式化单条记忆的 L1 元数据与 L2 正文（L3 仅列清单，不展开内容）。"""
         lines = [
             f"id: {record.id}",
             f"title: {record.title}",
@@ -268,29 +374,47 @@ class MemoryManager:
         ]
         if record.tags:
             lines.append(f"tags: {', '.join(record.tags)}")
+        if record.keywords:
+            lines.append(f"keywords: {', '.join(record.keywords)}")
         if record.updated_at:
             lines.append(f"updated_at: {record.updated_at}")
         if record.path is not None:
             lines.append(f"path: {record.path}")
         lines.append("")
         lines.append(record.content)
+        if record.extensions:
+            lines.append("")
+            lines.append(
+                f"extensions (L3, use `memory_read_extension` to read): "
+                f"{', '.join(record.extensions)}"
+            )
         return "\n".join(lines)
 
 
-def _format_search_results(query: str, results: Sequence[MemorySearchResult]) -> str:
+def _format_search_results(
+    query: str,
+    results: Sequence[MemorySearchResult],
+    *,
+    deep: bool,
+) -> str:
     """将检索命中结果格式化为紧凑纯文本清单。"""
     if not results:
-        return f"No memories matched '{query}'."
+        hint = "" if deep else " (try --deep to search L2 body)"
+        return f"No memories matched '{query}'{hint}."
 
-    lines = [f"Memory matches for '{query}' ({len(results)}):"]
+    mode_label = "L1+L2" if deep else "L1"
+    lines = [f"Memory matches for '{query}' [{mode_label}] ({len(results)}):"]
     for item in results:
-        rec = item.record
-        pin_mark = " [pinned]" if rec.pinned else ""
-        summary = rec.summary or derive_summary(rec.content, max_chars=100)
+        meta = item.meta
+        pin_mark = " [pinned]" if meta.pinned else ""
+        layer_mark = " [L2]" if item.matched_layer == "l2" else ""
+        ext_mark = f" [ext: {', '.join(meta.extensions)}]" if meta.extensions else ""
+        summary = meta.summary
         line = (
-            f"- {rec.id} [{rec.scope}/{rec.kind}]{pin_mark} (score={item.score:.2f}): {rec.title}"
+            f"- {meta.id} [{meta.scope}/{meta.kind}]{pin_mark}{layer_mark}{ext_mark} "
+            f"(score={item.score:.2f}): {meta.title}"
         )
-        if summary and summary != rec.title:
+        if summary and summary != meta.title:
             line = f"{line} — {summary}"
         lines.append(line)
     return "\n".join(lines)
@@ -308,24 +432,31 @@ def _split_leading_option(text: str) -> tuple[str, str]:
 
 
 def _resolve_memory_list_command(rest: str, manager: MemoryManager) -> SlashMemoryResolution:
-    """解析 `/memory`、`/memory search <query>` 与 `/memory show|read <id>`。"""
+    """解析 `/memory`、`/memory search [--deep] <query>`、`/memory show|read <id>` 与 `/memory ext <id> <name>`。"""
     if not rest:
         return SlashMemoryResolution(action="local_reply", text=manager.format_memory_list())
 
     sub, arg = _split_leading_option(rest)
     sub_lower = sub.lower()
     if sub_lower == "search":
-        query = arg.strip()
+        deep = False
+        remaining = arg.lstrip()
+        if remaining.startswith("--deep"):
+            token, after = _split_leading_option(remaining)
+            if token == "--deep":
+                deep = True
+                remaining = after
+        query = remaining.strip()
         if not query:
             return SlashMemoryResolution(
                 action="local_reply",
-                text="Usage: /memory search <query>",
+                text="Usage: /memory search [--deep] <query>",
                 is_error=True,
             )
-        results = manager.search(query, limit=10)
+        results = manager.search(query, limit=10, deep=deep)
         return SlashMemoryResolution(
             action="local_reply",
-            text=_format_search_results(query, results),
+            text=_format_search_results(query, results, deep=deep),
         )
 
     if sub_lower in {"show", "read"}:
@@ -351,11 +482,46 @@ def _resolve_memory_list_command(rest: str, manager: MemoryManager) -> SlashMemo
             text=manager.format_record_detail(record),
         )
 
+    if sub_lower in {"ext", "extension"}:
+        memory_id, ext_rest = _split_leading_option(arg)
+        ext_name = ext_rest.strip()
+        if not memory_id or not ext_name:
+            return SlashMemoryResolution(
+                action="local_reply",
+                text="Usage: /memory ext <id> <extension>",
+                is_error=True,
+            )
+        try:
+            content = manager.read_extension(memory_id, ext_name)
+        except ValueError as exc:
+            return SlashMemoryResolution(action="local_reply", text=f"Error: {exc}", is_error=True)
+        if content is None:
+            available = manager.list_extensions(memory_id)
+            if available:
+                return SlashMemoryResolution(
+                    action="local_reply",
+                    text=(
+                        f"Error: extension '{ext_name}' not found for memory '{memory_id}'. "
+                        f"Available: {', '.join(available)}."
+                    ),
+                    is_error=True,
+                )
+            return SlashMemoryResolution(
+                action="local_reply",
+                text=f"Error: extension '{ext_name}' not found for memory '{memory_id}'.",
+                is_error=True,
+            )
+        return SlashMemoryResolution(
+            action="local_reply",
+            text=f"memory_id: {memory_id}\nextension: {ext_name}\n\n{content}",
+        )
+
     return SlashMemoryResolution(
         action="local_reply",
         text=(
             f"Error: unknown /memory subcommand '{sub}'. "
-            "Usage: /memory | /memory search <query> | /memory show <id>"
+            "Usage: /memory | /memory search [--deep] <query> | "
+            "/memory show <id> | /memory ext <id> <name>"
         ),
         is_error=True,
     )

@@ -201,6 +201,11 @@ def summarize_tool_call(call: ToolCall, *, max_len: int = 72) -> str:
     elif name == "memory_read":
         detail = str(args.get("memory_id") or "")
         label = "MemoryRead"
+    elif name == "memory_read_extension":
+        mem_id = str(args.get("memory_id") or "")
+        ext = str(args.get("extension") or "")
+        detail = f"{mem_id}/{ext}" if (mem_id and ext) else (mem_id or ext)
+        label = "MemoryExt"
     elif name == "memory_save":
         detail = str(args.get("memory_id") or args.get("title") or "")
         label = "MemorySave"
@@ -520,7 +525,7 @@ class TerminalDisplay:
         commands = (
             ("/help", "显示本帮助信息"),
             ("/skills", "查看可用技能（支持 /<skill_id> [任务] 直接触发）"),
-            ("/memory", "查看或搜索长期记忆（支持 search / show）"),
+            ("/memory", "查看或搜索长期记忆（支持 search / show / ext）"),
             ("/remember", "保存一条长期记忆（支持 --user / --pin / --kind）"),
             ("/forget", "删除指定 ID 的长期记忆（支持 --user / --workspace）"),
             ("/status", "查看当前模型、工作区、累计耗时与 Token 统计"),

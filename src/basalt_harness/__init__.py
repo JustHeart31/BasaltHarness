@@ -60,6 +60,8 @@ from basalt_harness.memory import (
     MemoryDeleteTool,
     MemoryKind,
     MemoryManager,
+    MemoryMeta,
+    MemoryReadExtensionTool,
     MemoryReadTool,
     MemoryRecord,
     MemoryRetriever,
@@ -83,11 +85,13 @@ from basalt_harness.memory import (
     compute_turn_flops,
     contains_secret,
     create_memory_tools,
+    extract_keywords,
     parse_context_file_to_messages,
     resolve_memory_slash_command,
     sanitize_openai_messages,
     serialize_messages_to_context_file,
     slugify_memory_id,
+    validate_extension_name,
 )
 from basalt_harness.models import ModelError, OpenAICompatModel
 from basalt_harness.protocols import Model, Tool
@@ -149,6 +153,8 @@ __all__ = [
     "MemoryDeleteTool",
     "MemoryKind",
     "MemoryManager",
+    "MemoryMeta",
+    "MemoryReadExtensionTool",
     "MemoryReadTool",
     "MemoryRecord",
     "MemoryRetriever",
@@ -221,6 +227,7 @@ __all__ = [
     "estimate_message_tokens",
     "estimate_messages_chars",
     "estimate_messages_tokens",
+    "extract_keywords",
     "micro_compact",
     "parse_context_file_to_messages",
     "resolve_memory_slash_command",
@@ -229,4 +236,5 @@ __all__ = [
     "serialize_messages_to_context_file",
     "slugify_memory_id",
     "snip_compact",
+    "validate_extension_name",
 ]
