@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -380,6 +381,8 @@ class MarkdownMemoryStore:
             ),
         }
         self._reject_secrets = reject_secrets
+        # 按文件绝对路径缓存 ((st_mtime_ns, st_size), MemoryRecord)，避免重复读盘与解析
+        self._file_cache: dict[Path, tuple[tuple[int, int], MemoryRecord]] = {}
 
     @property
     def user_dir(self) -> Path | None:
@@ -391,8 +394,50 @@ class MarkdownMemoryStore:
         """返回项目 workspace 记忆目录路径（未配置时为 None）。"""
         return self._dirs["workspace"]
 
+    def clear_cache(self) -> None:
+        """清空已缓存的记忆记录，下次读取时重新从磁盘加载。"""
+        self._file_cache.clear()
+
     def _scope_dir(self, scope: MemoryScope) -> Path | None:
         return self._dirs[scope]
+
+    def _evict_scope_missing(self, directory: Path, live_paths: set[Path]) -> None:
+        """清理指定作用域目录下已从磁盘移除的残留缓存项。"""
+        for cached_path in list(self._file_cache):
+            if cached_path.parent == directory and cached_path not in live_paths:
+                self._file_cache.pop(cached_path, None)
+
+    def _load_cached_record(
+        self,
+        file_path: Path,
+        *,
+        default_scope: MemoryScope,
+        stat_result: os.stat_result | None = None,
+    ) -> MemoryRecord | None:
+        """按 `(st_mtime_ns, st_size)` 命中内存缓存读取记忆，失效或未命中时回源读盘。"""
+        resolved = file_path.expanduser().resolve()
+        if stat_result is None:
+            try:
+                st = resolved.stat()
+            except OSError:
+                self._file_cache.pop(resolved, None)
+                return None
+        else:
+            st = stat_result
+
+        stamp = (st.st_mtime_ns, st.st_size)
+        cached = self._file_cache.get(resolved)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+
+        try:
+            record = _read_record_from_file(resolved, default_scope=default_scope)
+        except (OSError, UnicodeDecodeError):
+            self._file_cache.pop(resolved, None)
+            return None
+
+        self._file_cache[resolved] = (stamp, record)
+        return record
 
     def _scopes_to_query(self, scope: MemoryScope | None) -> tuple[MemoryScope, ...]:
         if scope is not None:
@@ -411,23 +456,46 @@ class MarkdownMemoryStore:
 
         for current_scope in self._scopes_to_query(scope):
             directory = self._scope_dir(current_scope)
-            if directory is None or not directory.is_dir():
+            if directory is None:
                 continue
-            for entry in sorted(directory.iterdir(), key=lambda p: p.name):
-                if (
-                    not entry.is_file()
-                    or entry.name.startswith(".")
-                    or entry.suffix.lower() != ".md"
-                    or entry.name.lower() == "readme.md"
-                ):
-                    continue
-                try:
-                    record = _read_record_from_file(entry, default_scope=current_scope)
-                except (OSError, UnicodeDecodeError):
-                    continue
-                if target_kind is not None and record.kind != target_kind:
-                    continue
-                records.append(record)
+            if not directory.is_dir():
+                self._evict_scope_missing(directory, set())
+                continue
+
+            live_paths: set[Path] = set()
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if (
+                            name.startswith(".")
+                            or not name.lower().endswith(".md")
+                            or name.lower() == "readme.md"
+                        ):
+                            continue
+                        try:
+                            if not entry.is_file():
+                                continue
+                            stat_result = entry.stat()
+                        except OSError:
+                            continue
+                        resolved = Path(entry.path).resolve()
+                        record = self._load_cached_record(
+                            resolved,
+                            default_scope=current_scope,
+                            stat_result=stat_result,
+                        )
+                        if record is None:
+                            continue
+                        live_paths.add(resolved)
+                        if target_kind is not None and record.kind != target_kind:
+                            continue
+                        records.append(record)
+            except OSError:
+                self._evict_scope_missing(directory, set())
+                continue
+
+            self._evict_scope_missing(directory, live_paths)
 
         # 利用 Python 稳定排序按多级优先级排列：id 升序 -> updated_at 倒序 -> workspace 优先 -> pinned 优先
         records.sort(key=lambda r: r.id)
@@ -450,10 +518,11 @@ class MarkdownMemoryStore:
                 continue
             file_path = directory / f"{validated_id}.md"
             if file_path.is_file():
-                try:
-                    return _read_record_from_file(file_path, default_scope=current_scope)
-                except (OSError, UnicodeDecodeError):
-                    return None
+                record = self._load_cached_record(file_path, default_scope=current_scope)
+                if record is not None:
+                    return record
+            else:
+                self._file_cache.pop(file_path.resolve(), None)
         return None
 
     def save(self, record: MemoryRecord) -> MemoryRecord:
@@ -489,15 +558,13 @@ class MarkdownMemoryStore:
 
         directory.mkdir(parents=True, exist_ok=True)
         file_path = directory / f"{validated_id}.md"
+        resolved_path = file_path.resolve()
         now = _utc_now_iso()
         created_at = record.created_at.strip() or now
-        if file_path.is_file():
-            try:
-                existing = _read_record_from_file(file_path, default_scope=validated_scope)
-                if existing.created_at:
-                    created_at = existing.created_at
-            except (OSError, UnicodeDecodeError):
-                pass
+        if resolved_path.is_file():
+            existing = self._load_cached_record(resolved_path, default_scope=validated_scope)
+            if existing is not None and existing.created_at:
+                created_at = existing.created_at
 
         saved = replace(
             record,
@@ -510,9 +577,15 @@ class MarkdownMemoryStore:
             tags=tuple(normalized_tags),
             created_at=created_at,
             updated_at=now,
-            path=file_path.resolve(),
+            path=resolved_path,
         )
         file_path.write_text(_serialize_record(saved), encoding="utf-8")
+        try:
+            st = resolved_path.stat()
+        except OSError:
+            self._file_cache.pop(resolved_path, None)
+        else:
+            self._file_cache[resolved_path] = ((st.st_mtime_ns, st.st_size), saved)
         return saved
 
     def delete(
@@ -541,7 +614,9 @@ class MarkdownMemoryStore:
                 "please specify scope explicitly."
             )
 
-        matches[0][1].unlink()
+        target_path = matches[0][1]
+        target_path.unlink()
+        self._file_cache.pop(target_path.resolve(), None)
         return True
 
 

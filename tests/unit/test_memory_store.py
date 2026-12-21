@@ -540,3 +540,75 @@ def test_cli_interactive_memory_commands_and_no_memory_flag(
     assert code_run == 0
     assert capsys.readouterr().out == "no mem\n"
     assert "memory_save" not in disabled_model.tool_names[0]
+
+
+def test_markdown_store_memory_cache_hits_write_through_and_external_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """验证按 (mtime_ns, size) 内存缓存命中、save 写穿、clear_cache 与外部增删改自动失效。"""
+    import basalt_harness.memory.store as store_module
+
+    read_calls = 0
+    original_read = store_module._read_record_from_file
+
+    def _counting_read(file_path: Path, *, default_scope: MemoryScope) -> MemoryRecord:
+        nonlocal read_calls
+        read_calls += 1
+        return original_read(file_path, default_scope=default_scope)
+
+    monkeypatch.setattr(store_module, "_read_record_from_file", _counting_read)
+
+    ws_dir = tmp_path / "ws_mem"
+    store = MarkdownMemoryStore(user_dir=tmp_path / "user_mem", workspace_dir=ws_dir)
+    manager = MemoryManager(store=store)
+
+    # 1. save() 写穿缓存：后续 list_records / get / search 均不触发磁盘解析
+    saved = manager.save(
+        memory_id="cached-note",
+        title="Cache note",
+        content="Initial cached content.",
+        kind="fact",
+        scope="workspace",
+    )
+    assert saved.path is not None
+    assert read_calls == 0
+
+    assert len(store.list_records()) == 1
+    assert store.get("cached-note") is not None
+    assert len(manager.search("cached")) == 1
+    assert read_calls == 0
+
+    # 2. clear_cache() 后首次读取回源一次，再次读取继续命中缓存
+    store.clear_cache()
+    assert len(store.list_records()) == 1
+    assert read_calls == 1
+    assert len(store.list_records()) == 1
+    assert store.get("cached-note") is not None
+    assert read_calls == 1
+
+    # 3. 外部直接修改文件内容：自动失效并重新读取
+    saved.path.write_text(
+        "# Cache note\nExternally updated content with extra text.", encoding="utf-8"
+    )
+    updated = store.get("cached-note")
+    assert updated is not None
+    assert "Externally updated content" in updated.content
+    assert read_calls == 2
+
+    # 4. 外部新增文件：list_records 只解析新增文件，旧文件继续命中缓存
+    extra_path = ws_dir / "external-extra.md"
+    extra_path.write_text("# Extra note\nAdded outside store.", encoding="utf-8")
+    ids = [r.id for r in store.list_records()]
+    assert set(ids) == {"cached-note", "external-extra"}
+    assert read_calls == 3
+
+    # 5. 外部删除文件：list_records 清理残留缓存；get() 返回 None 且清除缓存项
+    extra_path.unlink()
+    assert [r.id for r in store.list_records()] == ["cached-note"]
+    assert extra_path.resolve() not in store._file_cache
+
+    saved.path.unlink()
+    assert store.get("cached-note") is None
+    assert saved.path.resolve() not in store._file_cache
+    assert store.list_records() == ()

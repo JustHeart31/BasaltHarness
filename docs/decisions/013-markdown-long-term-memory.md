@@ -15,6 +15,7 @@
    - **双作用域（`MemoryScope`）**：`user`（`~/.config/basalt-harness/memory/`，跨项目通用）与 `workspace`（`<workspace>/.basalt/memory/`，默认加入 `.gitignore`，读取时 `workspace` 优先于 `user`）。
    - **四类记忆（`MemoryKind`）**：`preference`、`rule`、`fact`、`experience`。
    - **双协议隔离**：定义 `MemoryStore`（存储后端）与 `MemoryRetriever`（检索后端，含 `index()` / `remove()` / `search()`）。默认提供 `MarkdownMemoryStore` 与 `KeywordMemoryRetriever`（支持英文词元与中文 CJK 2-gram 加权检索）；未来接入 Vector Store 时仅需新增检索器实现并注入 `MemoryManager`。
+   - **按文件内存缓存**：`MarkdownMemoryStore` 按 `(st_mtime_ns, st_size)` 缓存已解析的 `MemoryRecord`，`save()` 执行写穿（write-through）更新，`delete()` 与目录扫描自动清理已删除条目，避免未变更文件被重复读盘与解析，同时保留外部手工修改的实时一致性。
    - **安全与容错**：
      - 惰性创建记忆目录（仅首次 `save()` 写入时创建，避免空目录污染项目）。
      - 严格校验 `memory_id` 格式（禁止路径穿越）；内置 `contains_secret()` 拦截明显 API Key、令牌与私钥写入。
