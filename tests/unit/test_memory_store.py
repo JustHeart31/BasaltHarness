@@ -128,6 +128,18 @@ def test_extract_keywords_captures_code_paths_headings_and_identifiers() -> None
     assert "st_mtime_ns" in kws
     assert not any(contains_secret(kw) for kw in kws)
 
+    # 长反引号片段（>48 字符）不得跨段错配出 prose 碎片，纯数字与停用词短语应被过滤
+    noisy_body = (
+        "Use `0.01` and `42` with `inside the` prose.\n"
+        'Added `.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)` inside the `is_vip` branch.'
+    )
+    noisy_kws = extract_keywords(noisy_body)
+    assert "is_vip" in noisy_kws
+    assert "ROUND_HALF_UP" in noisy_kws
+    assert "0.01" not in noisy_kws
+    assert "42" not in noisy_kws
+    assert "inside the" not in noisy_kws
+
 
 def test_markdown_store_lazy_dirs_roundtrip_update_and_handwritten_fallback(
     tmp_path: Path,

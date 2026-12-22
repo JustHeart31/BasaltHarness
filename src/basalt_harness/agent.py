@@ -33,7 +33,11 @@ DEFAULT_SYSTEM_PROMPT = (
     "Otherwise start with a targeted file or symbol search. "
     "Avoid routine pwd, ls and find sequences that collect overlapping information.\n"
     "Batch independent tool calls in one response. "
-    "When a call depends on an earlier result, wait for that result before requesting it."
+    "When a call depends on an earlier result, wait for that result before requesting it.\n"
+    "Delegate broad or unfamiliar exploration to a `research` subagent and pass already-known "
+    "findings in `context` so it does not re-fetch them. When file paths are already known and "
+    "you plan to edit them directly, read them yourself or reuse the subagent's factual report "
+    "instead of re-reading every file it already checked."
 )
 
 

@@ -1,6 +1,7 @@
 """最简 Bash 命令执行工具，内置超时强杀与输出截断保护。"""
 
 import os
+import re
 import signal
 import subprocess
 from dataclasses import dataclass, field
@@ -24,6 +25,17 @@ _BASH_SCHEMA = ToolSchema(
         "additionalProperties": False,
     },
 )
+
+
+_BASH_EXIT_CODE_RE = re.compile(r"^exit_code:\s*(-?\d+)\b", re.MULTILINE)
+
+
+def is_bash_nonzero_exit(output: str) -> bool:
+    """检测 `bash` 工具输出中的 `exit_code:` 是否为非零退出码。"""
+    match = _BASH_EXIT_CODE_RE.search(output)
+    if match is None:
+        return False
+    return int(match.group(1)) != 0
 
 
 def _truncate(text: str, max_chars: int) -> str:

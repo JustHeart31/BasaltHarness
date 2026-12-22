@@ -28,8 +28,75 @@ _ASCII_WORD_RE = re.compile(r"[a-z0-9_-]+")
 _ASCII_ALNUM_RE = re.compile(r"[a-z0-9]")
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 
-# 从 L2 正文自动抽取 L1 硬线索的规则
-_INLINE_CODE_RE = re.compile(r"`([^`\n]{2,48})`")
+# 从 L2 正文自动抽取 L1 硬线索的规则（先完整配对反引号，再在过滤阶段限制长度，避免跨段错配）
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_NUMERIC_ONLY_RE = re.compile(r"^[+-]?\d+(?:[.,:_]\d+)*%?$")
+_PLAIN_ALPHA_PHRASE_RE = re.compile(r"^[A-Za-z]+(?:\s+[A-Za-z]+)*$")
+_KEYWORD_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "of",
+        "with",
+        "from",
+        "by",
+        "as",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "this",
+        "that",
+        "these",
+        "those",
+        "it",
+        "its",
+        "if",
+        "else",
+        "then",
+        "when",
+        "not",
+        "no",
+        "into",
+        "inside",
+        "outside",
+        "before",
+        "after",
+        "under",
+        "over",
+        "between",
+        "all",
+        "any",
+        "can",
+        "will",
+        "should",
+        "must",
+        "only",
+        "also",
+        "more",
+        "less",
+        "such",
+        "than",
+        "so",
+        "do",
+        "does",
+        "did",
+        "have",
+        "has",
+        "had",
+    }
+)
 _FILE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_/-])"
     r"([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\."
@@ -319,6 +386,17 @@ def _merge_keywords(*groups: Sequence[str], max_keywords: int = 24) -> tuple[str
     return tuple(merged)
 
 
+def _is_noise_keyword(token: str) -> bool:
+    """过滤纯数字常量与完全由常见英文停用词构成的噪声短语。"""
+    if _NUMERIC_ONLY_RE.match(token):
+        return True
+    if _PLAIN_ALPHA_PHRASE_RE.match(token):
+        words = token.lower().split()
+        if all(word in _KEYWORD_STOPWORDS for word in words):
+            return True
+    return False
+
+
 def extract_keywords(content: str, *, max_keywords: int = 20) -> tuple[str, ...]:
     """从 L2 正文自动抽取高价值硬线索（反引号代码、文件路径、标题与标识符）。"""
     if max_keywords <= 0:
@@ -333,7 +411,7 @@ def extract_keywords(content: str, *, max_keywords: int = 20) -> tuple[str, ...]
         if len(candidates) >= max_keywords:
             return
         cleaned = " ".join(raw.splitlines()).strip()
-        if not cleaned or contains_secret(cleaned):
+        if not cleaned or contains_secret(cleaned) or _is_noise_keyword(cleaned):
             return
         lowered = cleaned.lower()
         if lowered in seen:

@@ -85,6 +85,7 @@ def test_tool_guidance_only_applies_to_default_prompt() -> None:
     default = model.calls[0][0][0]["content"]
     assert "targeted file or symbol search" in default
     assert "Batch independent tool calls in one response" in default
+    assert "reuse the subagent's factual report" in default
     assert model.calls[1][0][0] == {"role": "system", "content": "Custom rules"}
 
 

@@ -21,13 +21,13 @@ from basalt_harness.events import (
     ToolCallCompletedEvent,
     ToolCallStartedEvent,
 )
+from basalt_harness.tools.bash import is_bash_nonzero_exit
 from basalt_harness.types import TokenUsage, ToolCall
 
 ColorMode: TypeAlias = Literal["auto", "always", "never"]
 
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _INLINE_MD_RE = re.compile(r"`([^`\n]+)`|\*\*([^*\n]+)\*\*")
-_BASH_EXIT_CODE_RE = re.compile(r"^exit_code:\s*(-?\d+)\b", re.MULTILINE)
 _THINKING_PREVIEW_LINES = 8
 _PROCESS_INDENT = "    "
 _SUB_INDENT = "      "
@@ -388,14 +388,6 @@ def _shorten_workspace(workspace: Path) -> str:
     return "~" if str(rel) == "." else f"~/{rel}"
 
 
-def _is_bash_nonzero_exit(output: str) -> bool:
-    """检测 `bash` 工具输出是否包含非零退出码。"""
-    match = _BASH_EXIT_CODE_RE.search(output)
-    if match is None:
-        return False
-    return int(match.group(1)) != 0
-
-
 class TerminalDisplay:
     """订阅 `AgentEvent` 并以 Claude Code / Codex CLI 风格渲染到终端的展示器。"""
 
@@ -679,7 +671,7 @@ class TerminalDisplay:
         style = self.style
         duration = format_duration(event.elapsed_seconds)
         failed = event.is_error or (
-            event.call.name == "bash" and _is_bash_nonzero_exit(event.output)
+            event.call.name == "bash" and is_bash_nonzero_exit(event.output)
         )
         icon = style.red("✗") if failed else style.green("✓")
         self._write_line(f"{_SUB_INDENT}{style.dim('└')} {icon} {style.dim(duration)}")

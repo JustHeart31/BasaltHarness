@@ -30,6 +30,8 @@ from basalt_harness.types import Message, StopReason, TokenUsage, ToolSchema
 _RESEARCH_SYSTEM_PROMPT = (
     "You are a focused read-only research subagent inside BasaltHarness. "
     "Investigate the delegated task thoroughly using your read-only tools. "
+    "Stay strictly scoped to the delegated task and do not load unrelated skills or memories "
+    "unless explicitly asked. "
     "Do not attempt to modify files or execute destructive actions. "
     "Return a concise, strictly factual conclusion citing exact file paths and evidence."
 )
@@ -422,7 +424,9 @@ def _build_run_subagent_schema(runner: SubagentRunner) -> ToolSchema:
         name="run_subagent",
         description=(
             "Delegate a focused subtask to an isolated subagent with its own fresh context "
-            "and todo list. Only the final result is returned to the main loop; full trace "
+            "and todo list. Use `research` for broad or unfamiliar read-only exploration; "
+            "reuse its factual report instead of re-reading every file it already checked. "
+            "Only the final result is returned to the main loop; full trace "
             "is archived when configured. "
             f"Profiles ({profile_descriptions})."
         ),
@@ -441,8 +445,8 @@ def _build_run_subagent_schema(runner: SubagentRunner) -> ToolSchema:
                 "context": {
                     "type": "string",
                     "description": (
-                        "Optional concise background passed to the subagent "
-                        "(it does not see the main conversation)."
+                        "Optional concise background and already-known findings passed to the "
+                        "subagent (it does not see the main conversation)."
                     ),
                 },
                 "max_steps": {

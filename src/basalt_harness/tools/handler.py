@@ -4,6 +4,7 @@ from collections.abc import Sequence
 
 from basalt_harness.hooks import HookRegistry, PostToolContext, PreToolContext
 from basalt_harness.protocols import Tool
+from basalt_harness.tools.bash import is_bash_nonzero_exit
 from basalt_harness.types import ToolCall, ToolSchema
 
 
@@ -82,7 +83,9 @@ class ToolHandler:
                         output = f"Error executing tool '{call.name}': {exc}"
                         is_error = True
                     else:
-                        is_error = output.startswith("Error:")
+                        is_error = output.startswith("Error:") or (
+                            call.name == "bash" and is_bash_nonzero_exit(output)
+                        )
 
         if active_hooks is not None:
             output = active_hooks.run_post_tool(

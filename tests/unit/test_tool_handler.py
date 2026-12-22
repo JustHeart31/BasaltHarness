@@ -142,3 +142,53 @@ def test_agent_accepts_external_tool_handler_and_rejects_conflict() -> None:
 
     with pytest.raises(ValueError, match="Cannot specify both"):
         BasaltAgent(model=model, tools=[_EchoTool()], tool_handler=handler)
+
+
+def test_handle_with_status_marks_bash_nonzero_exit_as_error() -> None:
+    """bash 返回非零 exit_code 时，ToolHandler 与 PostToolHook 均应收到 is_error=True。"""
+    from basalt_harness.hooks import HookRegistry, PostToolContext
+
+    class _FakeBash:
+        def __init__(self, output: str) -> None:
+            self._output = output
+            self._schema = ToolSchema(
+                name="bash",
+                description="fake bash",
+                parameters={"type": "object"},
+            )
+
+        @property
+        def schema(self) -> ToolSchema:
+            return self._schema
+
+        def execute(self, arguments: dict[str, Any]) -> str:
+            return self._output
+
+    seen_flags: list[bool] = []
+
+    def _record_post(ctx: PostToolContext) -> None:
+        seen_flags.append(ctx.is_error)
+
+    hooks = HookRegistry(post_tool=[_record_post])
+
+    fail_handler = ToolHandler(
+        [_FakeBash("exit_code: 1\nstderr:\nNo module named pytest")], hooks=hooks
+    )
+    _, fail_is_error = fail_handler.handle_with_status(ToolCall(id="b1", name="bash"))
+    assert fail_is_error is True
+
+    # stdout 里包含字面 exit_code: 1，但首行退出码为 0，不应误判
+    ok_handler = ToolHandler(
+        [_FakeBash("exit_code: 0\nstdout:\nexit_code: 1")],
+        hooks=hooks,
+    )
+    _, ok_is_error = ok_handler.handle_with_status(ToolCall(id="b2", name="bash"))
+    assert ok_is_error is False
+
+    # 非 bash 工具输出包含 exit_code: 1 不应被 bash 规则误标
+    echo_handler = ToolHandler([_EchoTool()], hooks=hooks)
+    _, echo_is_error = echo_handler.handle_with_status(
+        ToolCall(id="e1", name="echo", arguments={"text": "exit_code: 1"})
+    )
+    assert echo_is_error is False
+    assert seen_flags == [True, False, False]

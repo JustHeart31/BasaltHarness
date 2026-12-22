@@ -375,3 +375,16 @@ def test_cli_registers_subagent_by_default_and_supports_no_subagent_flag(
     assert cli.main(["--cwd", str(workspace), "--no-subagent", "--quiet", "hello"]) == 0
     assert capsys.readouterr().out == "without subagent\n"
     assert "run_subagent" not in disabled_model.tool_names[0]
+
+
+def test_subagent_prompts_and_schema_encourage_scoped_delegation_and_reuse() -> None:
+    """research 提示词与 run_subagent schema 应约束职责边界并鼓励复用调研结果。"""
+    profiles = create_default_subagent_profiles()
+    research_prompt = profiles["research"].system_prompt
+    assert "do not load unrelated skills or memories" in research_prompt
+
+    runner = SubagentRunner(model=_StubModel([]), profiles=profiles)
+    schema = RunSubagentTool(runner=runner).schema
+    assert "reuse its factual report" in schema.description
+    context_prop = schema.parameters["properties"]["context"]["description"]
+    assert "already-known findings" in context_prop
