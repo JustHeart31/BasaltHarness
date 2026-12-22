@@ -95,6 +95,16 @@ from basalt_harness.memory import (
 )
 from basalt_harness.models import ModelError, OpenAICompatModel
 from basalt_harness.protocols import Model, Tool
+from basalt_harness.sandbox import (
+    EnvironmentConfig,
+    EnvironmentFactory,
+    EnvironmentManager,
+    ExecutionEnvironment,
+    ExecutionRequest,
+    ExecutionResult,
+    SandboxEnvironmentError,
+    merge_environment_config,
+)
 from basalt_harness.skills import (
     LoadSkillTool,
     SkillLoader,
@@ -151,7 +161,13 @@ __all__ = [
     "ContextTransform",
     "DisplayConfig",
     "EditFileTool",
+    "EnvironmentConfig",
+    "EnvironmentFactory",
+    "EnvironmentManager",
     "EventHandler",
+    "ExecutionEnvironment",
+    "ExecutionRequest",
+    "ExecutionResult",
     "ExtractiveSummarizer",
     "HookRegistry",
     "KeywordMemoryRetriever",
@@ -191,6 +207,7 @@ __all__ = [
     "RunCompletedEvent",
     "RunStartedEvent",
     "RunSubagentTool",
+    "SandboxEnvironmentError",
     "SkillLoader",
     "SkillMetadata",
     "SlashMemoryAction",
@@ -240,6 +257,7 @@ __all__ = [
     "estimate_messages_chars",
     "estimate_messages_tokens",
     "extract_keywords",
+    "merge_environment_config",
     "micro_compact",
     "parse_context_file_to_messages",
     "resolve_memory_slash_command",
