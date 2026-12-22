@@ -212,6 +212,11 @@ def summarize_tool_call(call: ToolCall, *, max_len: int = 72) -> str:
     elif name == "memory_delete":
         detail = str(args.get("memory_id") or "")
         label = "MemoryDelete"
+    elif name == "run_subagent":
+        profile = str(args.get("profile") or "research")
+        task = str(args.get("task") or "")
+        detail = f"{profile}: {task}" if task else profile
+        label = "Subagent"
     else:
         label = name
         detail = ", ".join(f"{k}={v!r}" for k, v in args.items()) if args else call.raw_arguments

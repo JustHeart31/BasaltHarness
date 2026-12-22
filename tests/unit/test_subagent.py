@@ -1,0 +1,377 @@
+"""同步 Subagent 委派机制（隔离上下文、独立待办、Hook 继承、防递归与过程留痕）离线测试。"""
+
+import json
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from basalt_harness import (
+    BasaltAgent,
+    HookRegistry,
+    MarkdownMemoryStore,
+    MemoryManager,
+    ModelError,
+    ModelResponse,
+    OutputFormatPostToolHook,
+    PermissionPreToolHook,
+    RunSubagentTool,
+    SubagentProfile,
+    SubagentRunner,
+    TodoItem,
+    TodoStore,
+    TokenUsage,
+    ToolCall,
+    cli,
+    create_default_subagent_profiles,
+    create_default_tool_handler,
+)
+from basalt_harness.display import summarize_tool_call
+from basalt_harness.models.openai_compat import OpenAICompatModel
+from basalt_harness.types import Message, ToolSchema
+
+
+class _StubModel:
+    """确定性离线 Fake 模型：按预设队列返回响应并记录调用参数。"""
+
+    def __init__(self, responses: list[ModelResponse], *, name: str = "stub-model") -> None:
+        self.model = name
+        self._responses = list(responses)
+        self.calls: list[list[Message]] = []
+        self.tool_names: list[list[str]] = []
+
+    def generate(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSchema] = (),
+    ) -> ModelResponse:
+        self.calls.append([dict(m) for m in messages])
+        self.tool_names.append([t.name for t in tools])
+        return self._responses.pop(0)
+
+
+class _ErrorModel:
+    """模拟模型接口故障的 Fake 模型。"""
+
+    model = "broken-model"
+
+    def generate(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSchema] = (),
+    ) -> ModelResponse:
+        raise ModelError("upstream timeout")
+
+
+def test_default_profiles_validation_and_research_read_only_boundary(tmp_path: Path) -> None:
+    """验证默认档位校验，且 research 子 Agent 严格只读（不含写文件、bash 与写记忆）。"""
+    with pytest.raises(ValueError, match="non-empty"):
+        SubagentProfile(name=" ", description="d", system_prompt="s")
+    with pytest.raises(ValueError, match="positive"):
+        SubagentProfile(name="p", description="d", system_prompt="s", max_steps=0)
+
+    profiles = create_default_subagent_profiles()
+    assert set(profiles) == {"research", "worker"}
+
+    with pytest.raises(ValueError, match="at least 1"):
+        SubagentRunner(model=_StubModel([]), max_depth=0)
+    with pytest.raises(ValueError, match="non-negative"):
+        SubagentRunner(model=_StubModel([]), current_depth=-1)
+    with pytest.raises(ValueError, match="not be empty"):
+        SubagentRunner(model=_StubModel([]), profiles={})
+    with pytest.raises(ValueError, match="does not match"):
+        SubagentRunner(model=_StubModel([]), profiles={"wrong": profiles["research"]})
+
+    store = MarkdownMemoryStore(user_dir=tmp_path / "u", workspace_dir=tmp_path / "w")
+    memory = MemoryManager(store=store)
+    model = _StubModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="w1",
+                        name="write_file",
+                        arguments={"path": "nope.txt", "content": "bad"},
+                    ),
+                    ToolCall(id="b1", name="bash", arguments={"command": "echo hi"}),
+                    ToolCall(
+                        id="m1",
+                        name="memory_save",
+                        arguments={"title": "t", "content": "c"},
+                    ),
+                )
+            ),
+            ModelResponse(content="Read-only verified."),
+        ]
+    )
+    runner = SubagentRunner(model=model, workspace=tmp_path, memory_manager=memory)
+    result = runner.run("Try forbidden writes", profile="research")
+
+    assert result.content == "Read-only verified."
+    exposed = set(model.tool_names[0])
+    assert "read_file" in exposed
+    assert {"memory_search", "memory_read", "memory_read_extension"} <= exposed
+    assert "write_file" not in exposed
+    assert "edit_file" not in exposed
+    assert "bash" not in exposed
+    assert "memory_save" not in exposed
+    assert "memory_delete" not in exposed
+    assert "todo_write" not in exposed
+    assert "run_subagent" not in exposed
+    assert not (tmp_path / "nope.txt").exists()
+
+
+def test_subagent_strict_context_isolation_and_transcript_archiving(tmp_path: Path) -> None:
+    """验证主循环仅接收子 Agent 最终摘要，不混入中间工具记录，且过程完整留痕。"""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    secret_detail = "RAW_INTERMEDIATE_TRACE_LINE_987654321"
+    (workspace / "alpha.txt").write_text(f"alpha header\n{secret_detail}\n", encoding="utf-8")
+    (workspace / "beta.txt").write_text("beta summary fact\n", encoding="utf-8")
+    transcript_dir = workspace / ".transcripts"
+
+    parent_model = _StubModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="sub1",
+                        name="run_subagent",
+                        arguments={
+                            "task": "Read alpha.txt and beta.txt and summarize facts.",
+                            "profile": "research",
+                            "context": "Focus on high-level facts only.",
+                        },
+                    ),
+                )
+            ),
+            ModelResponse(content="Main answer based on subagent summary."),
+        ],
+        name="parent-model",
+    )
+    sub_model = _StubModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(id="r1", name="read_file", arguments={"path": "alpha.txt"}),
+                    ToolCall(id="r2", name="read_file", arguments={"path": "beta.txt"}),
+                ),
+                usage=TokenUsage(120, 20, 140),
+            ),
+            ModelResponse(
+                content="Summary: alpha and beta are present.",
+                usage=TokenUsage(180, 30, 210),
+            ),
+        ],
+        name="sub-research-model",
+    )
+    profiles = create_default_subagent_profiles()
+    profiles["research"] = SubagentProfile(
+        name="research",
+        description=profiles["research"].description,
+        system_prompt=profiles["research"].system_prompt,
+        allowed_tools=profiles["research"].allowed_tools,
+        max_steps=profiles["research"].max_steps,
+        enable_todo=False,
+        read_only_memory=True,
+        model=sub_model,
+    )
+    runner = SubagentRunner(
+        model=parent_model,
+        workspace=workspace,
+        profiles=profiles,
+        transcript_dir=transcript_dir,
+    )
+    # 构造阶段不提前创建留痕目录
+    assert not transcript_dir.exists()
+
+    parent_handler = create_default_tool_handler(workspace=workspace, subagent_runner=runner)
+    parent_agent = BasaltAgent(model=parent_model, tool_handler=parent_handler)
+    parent_result = parent_agent.run("Investigate the two files.")
+
+    assert parent_result.content == "Main answer based on subagent summary."
+    # 主上下文不得包含子 Agent 的原始文件内容或中间 read_file 记录
+    joined_parent = "\n".join(str(m.get("content") or "") for m in parent_agent.messages)
+    assert "Summary: alpha and beta are present." in joined_parent
+    assert "subagent: research" in joined_parent
+    assert secret_detail not in joined_parent
+    assert "alpha header" not in joined_parent
+    assert "beta summary fact" not in joined_parent
+
+    # 独立模型确实被调用且未看到主对话内容
+    assert len(sub_model.calls) == 2
+    sub_prompt = str(sub_model.calls[0][-1]["content"])
+    assert "Focus on high-level facts only." in sub_prompt
+    assert "Investigate the two files." not in sub_prompt
+
+    # 留痕 JSON 完整落盘
+    files = list(transcript_dir.glob("subagent_research_*.json"))
+    assert len(files) == 1
+    payload = json.loads(files[0].read_text(encoding="utf-8"))
+    assert payload["profile"] == "research"
+    assert payload["stop_reason"] == "completed"
+    assert payload["steps"] == 2
+    assert payload["tool_call_count"] == 2
+    assert payload["usage"] == {"prompt_tokens": 300, "completion_tokens": 50, "total_tokens": 350}
+    assert payload["content"] == "Summary: alpha and beta are present."
+    assert any(secret_detail in str(m.get("content") or "") for m in payload["messages"])
+
+
+def test_worker_subagent_isolates_todos_and_inherits_safety_hooks(tmp_path: Path) -> None:
+    """worker 子 Agent 应使用独立 TodoStore，且危险命令仍被父级安全 Hook 拦截。"""
+    parent_todos = TodoStore()
+    parent_todos.replace([TodoItem(id="p1", content="Parent task", status="in_progress")])
+    hooks = HookRegistry(
+        pre_tool=[PermissionPreToolHook()],
+        post_tool=[OutputFormatPostToolHook()],
+    )
+
+    sub_model = _StubModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="t1",
+                        name="todo_write",
+                        arguments={
+                            "todos": [
+                                {"id": "s1", "content": "Child task", "status": "in_progress"}
+                            ]
+                        },
+                    ),
+                    ToolCall(id="b1", name="bash", arguments={"command": "rm -rf /"}),
+                )
+            ),
+            # 此时子 Todo 未完成，TodoStopHook 应要求续跑
+            ModelResponse(content="Trying to stop early."),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="t2",
+                        name="todo_write",
+                        arguments={
+                            "todos": [{"id": "s1", "content": "Child task", "status": "completed"}]
+                        },
+                    ),
+                )
+            ),
+            ModelResponse(content="Worker done."),
+        ]
+    )
+    runner = SubagentRunner(
+        model=sub_model,
+        workspace=tmp_path,
+        pre_tool_hooks=hooks.pre_tool_hooks,
+        post_tool_hooks=hooks.post_tool_hooks,
+    )
+    result = runner.run("Run worker subtask", profile="worker")
+
+    assert result.content == "Worker done."
+    assert result.stop_reason == "completed"
+    # 危险 bash 被继承的 PermissionPreToolHook 拦截
+    assert any("blocked safety pattern" in str(m.get("content") or "") for m in result.messages)
+    # 父级 TodoStore 未受子 Agent 影响
+    assert [(item.id, item.status) for item in parent_todos.items] == [("p1", "in_progress")]
+
+
+def test_subagent_recursion_guard_max_steps_truncation_and_tool_errors(tmp_path: Path) -> None:
+    """验证防递归套娃、max_steps 优雅返回、超长截断、工具报错与 CLI --no-subagent。"""
+    # 1. 深度超限直接抛错
+    deep_runner = SubagentRunner(model=_StubModel([]), max_depth=1, current_depth=1)
+    with pytest.raises(ValueError, match="recursion depth limit"):
+        deep_runner.run("nested task")
+
+    # 2. 即使通过 extra_tools 塞入 run_subagent，默认 max_depth=1 也必须剥离
+    probe_model = _StubModel([ModelResponse(content="no recursion")])
+    normal_runner = SubagentRunner(model=probe_model, workspace=tmp_path)
+    extra_tool = RunSubagentTool(runner=normal_runner)
+    guarded_runner = SubagentRunner(
+        model=probe_model,
+        workspace=tmp_path,
+        extra_tools=[extra_tool],
+        max_depth=1,
+    )
+    guarded_runner.run("check tools", profile="worker")
+    assert "run_subagent" not in probe_model.tool_names[0]
+
+    # 3. 达到 max_steps 时返回 partial result 而不是抛异常
+    loop_model = _StubModel(
+        [
+            ModelResponse(
+                content="Partial step 1",
+                tool_calls=(ToolCall(id="r1", name="read_file", arguments={"path": "x.txt"}),),
+            ),
+            ModelResponse(
+                content="Partial step 2",
+                tool_calls=(ToolCall(id="r2", name="read_file", arguments={"path": "x.txt"}),),
+            ),
+        ]
+    )
+    step_runner = SubagentRunner(model=loop_model, workspace=tmp_path)
+    tool = RunSubagentTool(runner=step_runner, max_output_chars=120)
+    out = tool.execute({"task": "keep looping", "max_steps": 2})
+    assert "status=max_steps" in out
+    assert "reached max_steps=2" in out
+
+    # 4. 超长输出截断
+    long_runner = SubagentRunner(model=_StubModel([ModelResponse(content="A" * 500)]))
+    long_tool = RunSubagentTool(runner=long_runner, max_output_chars=100)
+    truncated = long_tool.execute({"task": "produce long text"})
+    assert "[truncated " in truncated
+
+    # 5. 参数校验与 ModelError 兜底
+    assert "Error:" in long_tool.execute({"task": ""})
+    assert "Error:" in long_tool.execute({"task": "ok", "max_steps": True})
+    assert "Error:" in long_tool.execute({"task": "ok", "profile": "unknown"})
+    err_tool = RunSubagentTool(runner=SubagentRunner(model=_ErrorModel()))
+    assert "upstream timeout" in err_tool.execute({"task": "boom"})
+
+    # 6. 终端工具摘要格式
+    assert (
+        summarize_tool_call(
+            ToolCall(
+                id="s1",
+                name="run_subagent",
+                arguments={"profile": "research", "task": "analyze memory"},
+            )
+        )
+        == "Subagent(research: analyze memory)"
+    )
+    assert (
+        summarize_tool_call(
+            ToolCall(id="s2", name="run_subagent", arguments={"task": "quick check"})
+        )
+        == "Subagent(research: quick check)"
+    )
+
+
+def test_cli_registers_subagent_by_default_and_supports_no_subagent_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """CLI 默认注册 run_subagent 工具，指定 --no-subagent 时移除。"""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    workspace = tmp_path / "proj"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+
+    default_model = _StubModel([ModelResponse(content="with subagent")])
+    monkeypatch.setattr(
+        OpenAICompatModel,
+        "from_env",
+        classmethod(lambda cls, environ: default_model),
+    )
+    assert cli.main(["--cwd", str(workspace), "--quiet", "hello"]) == 0
+    assert capsys.readouterr().out == "with subagent\n"
+    assert "run_subagent" in default_model.tool_names[0]
+
+    disabled_model = _StubModel([ModelResponse(content="without subagent")])
+    monkeypatch.setattr(
+        OpenAICompatModel,
+        "from_env",
+        classmethod(lambda cls, environ: disabled_model),
+    )
+    assert cli.main(["--cwd", str(workspace), "--no-subagent", "--quiet", "hello"]) == 0
+    assert capsys.readouterr().out == "without subagent\n"
+    assert "run_subagent" not in disabled_model.tool_names[0]

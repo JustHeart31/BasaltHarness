@@ -20,6 +20,7 @@ from basalt_harness.memory.manager import MemoryManager, resolve_memory_slash_co
 from basalt_harness.memory.store import MarkdownMemoryStore
 from basalt_harness.models.openai_compat import ModelError, OpenAICompatModel
 from basalt_harness.skills import SkillLoader, resolve_skill_slash_command
+from basalt_harness.subagent import SubagentRunner
 from basalt_harness.todo import TodoStopHook, TodoStore
 from basalt_harness.tools import create_default_tool_handler
 from basalt_harness.types import TokenUsage
@@ -87,6 +88,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--no-memory",
         action="store_true",
         help="禁用本次会话的跨会话长期记忆。",
+    )
+    parser.add_argument(
+        "--no-subagent",
+        action="store_true",
+        help="禁用同步 Subagent 委派工具（run_subagent）。",
     )
     parser.add_argument(
         "--color",
@@ -157,12 +163,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         post_tool=[OutputFormatPostToolHook()],
         stop=[TodoStopHook(todo_store)],
     )
+    subagent_runner: SubagentRunner | None = None
+    if not args.no_subagent:
+        subagent_runner = SubagentRunner(
+            model=model,
+            workspace=workspace,
+            pre_tool_hooks=hooks.pre_tool_hooks,
+            post_tool_hooks=hooks.post_tool_hooks,
+            skill_loader=active_skill_loader,
+            memory_manager=memory_manager,
+            transcript_dir=workspace / ".transcripts",
+        )
     tool_handler = create_default_tool_handler(
         workspace=args.cwd,
         hooks=hooks,
         todo_store=todo_store,
         skill_loader=active_skill_loader,
         memory_manager=memory_manager,
+        subagent_runner=subagent_runner,
     )
     compactor = ContextCompactor(CompactionConfig(transcript_dir=workspace / ".transcripts"))
     agent = BasaltAgent(

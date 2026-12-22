@@ -103,6 +103,13 @@ from basalt_harness.skills import (
     SlashSkillResolution,
     resolve_skill_slash_command,
 )
+from basalt_harness.subagent import (
+    RunSubagentTool,
+    SubagentProfile,
+    SubagentResult,
+    SubagentRunner,
+    create_default_subagent_profiles,
+)
 from basalt_harness.todo import TodoItem, TodoStatus, TodoStopHook, TodoStore, TodoWriteTool
 from basalt_harness.tools import (
     BashTool,
@@ -183,6 +190,7 @@ __all__ = [
     "ReadFileTool",
     "RunCompletedEvent",
     "RunStartedEvent",
+    "RunSubagentTool",
     "SkillLoader",
     "SkillMetadata",
     "SlashMemoryAction",
@@ -195,6 +203,9 @@ __all__ = [
     "StopHook",
     "StopHookContinuedEvent",
     "StopReason",
+    "SubagentProfile",
+    "SubagentResult",
+    "SubagentRunner",
     "TerminalDisplay",
     "ThresholdCompactionConfig",
     "ThresholdCompactionStats",
@@ -222,6 +233,7 @@ __all__ = [
     "compute_prefix_reuse_tokens",
     "compute_turn_flops",
     "contains_secret",
+    "create_default_subagent_profiles",
     "create_default_tool_handler",
     "create_memory_tools",
     "estimate_message_tokens",

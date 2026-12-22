@@ -40,6 +40,7 @@ BasaltHarness 是一个智能体运行框架（Agent Harness）。模型可以�
 | [context.py](../src/basalt_harness/context.py)、[compaction.py](../src/basalt_harness/compaction.py) | `ContextManager` 管理消息、置顶约束和统计，`ContextCompactor` 负责 CLI 默认的四步压缩。 |
 | [memory/](../src/basalt_harness/memory/) | 提供双阈值压缩、文件化上下文、轨迹指标，以及三层渐进式长期记忆（L1 `_index.json` 元数据、L2 Markdown 正文、L3 独立扩展目录、`MemoryManager` 与记忆工具集）。 |
 | [events.py](../src/basalt_harness/events.py)、[display.py](../src/basalt_harness/display.py) | 主循环发出结构化事件，`TerminalDisplay` 订阅并展示运行进度。其他界面可实现 `EventHandler`。 |
+| [subagent.py](../src/basalt_harness/subagent.py) | 提供同步 Subagent 委派（`SubagentProfile`、`SubagentRunner`、`RunSubagentTool`），隔离上下文与待办、继承安全 Hook 并归档 `.transcripts/subagent_*.json`。 |
 
 ## 上下文与压缩
 
@@ -58,4 +59,4 @@ BasaltHarness 是一个智能体运行框架（Agent Harness）。模型可以�
 
 ## 后续演进
 
-后续可在现有运行框架上扩展会话恢复、向量化/混合记忆检索（基于面向 L1 的 `MemoryRetriever` 协议）、自动记忆沉淀、隔离执行环境和子任务调度。当前 Bash 工具在本机运行，权限 Hook 提供规则检查，尚无独立沙箱。
+后续可在现有运行框架上扩展会话恢复、向量化/混合记忆检索（基于面向 L1 的 `MemoryRetriever` 协议）、自动记忆沉淀、并发 Subagent 调度和隔离沙箱。当前 Bash 工具在本机运行，权限 Hook 提供规则检查，尚无独立沙箱。

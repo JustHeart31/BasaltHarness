@@ -57,3 +57,4 @@ sequenceDiagram
 | CLI 如何压缩长对话？ | [context.py](../src/basalt_harness/context.py) · [compaction.py](../src/basalt_harness/compaction.py) | [上下文接口](decisions/010-context-manager-skeleton.md) · [四步压缩](decisions/011-four-step-context-compaction.md) |
 | 如何比较不同上下文策略？ | [评测入口](../evals/context_comparison/run.py) · [实验组装](../evals/context_comparison/runner.py) | [双阈值压缩与 CLM](decisions/011-context-compaction-and-clm.md) |
 | 如何跨会话记住偏好、规则与经验？ | [memory/store.py](../src/basalt_harness/memory/store.py) · [memory/manager.py](../src/basalt_harness/memory/manager.py) · [memory/tools.py](../src/basalt_harness/memory/tools.py) | [Markdown 长期记忆](decisions/013-markdown-long-term-memory.md) · [三层渐进记忆](decisions/014-progressive-tiered-memory.md) |
+| 如何隔离执行子任务并只回传结果？ | [subagent.py](../src/basalt_harness/subagent.py) | [同步 Subagent 委派](decisions/015-subagent-isolated-delegation.md) |
