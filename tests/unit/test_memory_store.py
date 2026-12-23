@@ -33,6 +33,11 @@ from basalt_harness.display import summarize_tool_call
 from basalt_harness.models.openai_compat import OpenAICompatModel
 from basalt_harness.types import Message, ToolSchema
 
+# 在测试运行时生成合成样本，避免在源码里留下完整的凭据格式。
+_FAKE_AWS_ID_SUFFIX = "TEST" * 4
+_FAKE_API_KEY = "sk-" + "0" * 26
+_FAKE_GITHUB_PAT = "github_pat_" + "0" * 22
+
 
 class _StubModel:
     """确定性离线 Fake 模型：按预设队列返回响应并记录收到的消息。"""
@@ -118,7 +123,7 @@ def test_extract_keywords_captures_code_paths_headings_and_identifiers() -> None
         "## Debug Checklist\n"
         "Run `pytest -v` when editing src/basalt_harness/context.py.\n"
         "Check ContextManager and st_mtime_ns behavior.\n"
-        "Do not leak `sk-1234567890abcdefghijklmnop`."
+        f"Do not leak `{_FAKE_API_KEY}`."
     )
     kws = extract_keywords(body)
     assert "pytest -v" in kws
@@ -224,9 +229,9 @@ def test_markdown_store_security_priority_and_delete_ambiguity(tmp_path: Path) -
             validate_extension_name(bad_ext)
 
     secret_samples = (
-        "sk-1234567890abcdefghijklmnop",
-        "ghp_1234567890abcdefghij",
-        "AKIAIOSFODNN7EXAMPLE",
+        _FAKE_API_KEY,
+        "ghp_" + "0" * 20,
+        "AKIA" + _FAKE_AWS_ID_SUFFIX,
         "-----BEGIN RSA PRIVATE KEY-----\nabc",
         "Authorization: Bearer abcdefghijklmnopqrstuvwx",
         "OPENAI_API_KEY=my-secret-value-123",
@@ -488,10 +493,10 @@ def test_memory_tools_and_l3_extensions_lifecycle(tmp_path: Path) -> None:
     # 非法参数与密钥拦截
     assert "Error:" in tools["memory_save"].execute({"title": "", "content": "x"})
     assert "Error:" in tools["memory_save"].execute(
-        {"title": "Leak", "content": "sk-1234567890abcdefghijklmnop"}
+        {"title": "Leak", "content": _FAKE_API_KEY, "tags": []}
     )
     assert "Error:" in tools["memory_save"].execute(
-        {"title": "Bad ext", "content": "ok", "extensions": {"../evil.txt": "boom"}}
+        {"title": "Bad ext", "content": "ok", "tags": [], "extensions": {"../evil.txt": "boom"}}
     )
     assert "Error:" in tools["memory_search"].execute({"query": ""})
     assert "Error:" in tools["memory_search"].execute({"query": "check", "limit": 0})
@@ -872,12 +877,12 @@ def test_secret_detection_broad_patterns_tags_keywords_and_no_false_positives(
         '{"api_key": "my-secret-value-12345"}',
         'api_key: "my-secret-value-12345"',
         "secret_key: my-yaml-secret-value-123",
-        "github_pat_11ABCDEF0123456789_xyz",
-        "glpat-abcdefghijklmnopqrst",
-        "xoxb-1234567890-abcdef123456",
-        "xoxp-1234567890-abcdef123456",
-        "AIzaSyD1234567890abcdefghijklmno",
-        "ASIAIOSFODNN7EXAMPLE",
+        _FAKE_GITHUB_PAT,
+        "glpat-" + "0" * 20,
+        "xoxb-" + "0" * 23,
+        "xoxp-" + "0" * 23,
+        "AIzaSy" + "0" * 26,
+        "ASIA" + _FAKE_AWS_ID_SUFFIX,
         "Authorization: Basic dXNlcjpwYXNz",
         "Basic dXNlcjpwYXNz",
         "Basic YWRtaW46c2VjcmV0MTIz",
@@ -916,7 +921,7 @@ def test_secret_detection_broad_patterns_tags_keywords_and_no_false_positives(
                 kind="fact",
                 scope="workspace",
                 content="Normal content.",
-                tags=("sk-1234567890abcdef1234567890",),
+                tags=(_FAKE_API_KEY,),
             )
         )
     assert not ws_dir.exists()
@@ -929,7 +934,7 @@ def test_secret_detection_broad_patterns_tags_keywords_and_no_false_positives(
                 kind="fact",
                 scope="workspace",
                 content="Normal content.",
-                keywords=("github_pat_11ABCDEF0123456789_xyz",),
+                keywords=(_FAKE_GITHUB_PAT,),
             )
         )
     assert not ws_dir.exists()
