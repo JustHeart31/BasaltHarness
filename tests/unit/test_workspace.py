@@ -4,6 +4,7 @@ import shutil
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -570,3 +571,136 @@ def test_workspace_worktree_mode_on_git_subdirectory(tmp_path: Path) -> None:
     untracked_sub.mkdir()
     with pytest.raises(WorkspaceError, match="does not exist in HEAD"):
         Workspace(untracked_sub, mode="worktree")
+
+
+def test_missing_copy_never_deletes_source(tmp_path: Path) -> None:
+    """临时副本被外部清理后，不得把源文件全部判定为删除。"""
+    note = tmp_path / "note.txt"
+    note.write_bytes(b"keep")
+    with Workspace(tmp_path, mode="copy") as ws:
+        shutil.rmtree(ws.root)
+        with pytest.raises(WorkspaceError):
+            ws.apply_to_source()
+        assert note.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("limit", [1, 1024])
+def test_incomplete_snapshot_is_rejected(tmp_path: Path, limit: int) -> None:
+    """普通文件或大文件读取失败时保留上一份完整快照，也禁止合回。"""
+    note = tmp_path / "note.txt"
+    note.write_bytes(b"keep")
+    with Workspace(tmp_path, mode="copy", max_snapshot_file_bytes=limit) as ws:
+        baseline = ws.snapshots
+        with patch.object(Path, "open", side_effect=PermissionError("denied")):
+            with pytest.raises(WorkspaceError, match=r"note\.txt"):
+                ws.snapshot()
+            assert ws.snapshots == baseline
+            with pytest.raises(WorkspaceError, match=r"note\.txt"):
+                ws.apply_to_source()
+        assert note.read_bytes() == b"keep"
+        assert ws.snapshot().snapshot_id == "snap_0002"
+
+
+def test_incomplete_walk_and_copy_are_rejected(tmp_path: Path) -> None:
+    """目录枚举和副本初始化失败都不能产生残缺基线。"""
+    note = tmp_path / "note.txt"
+    note.write_bytes(b"keep")
+    ws = Workspace(tmp_path)
+    with (
+        patch("os.scandir", side_effect=PermissionError("denied")),
+        pytest.raises(WorkspaceError, match="denied"),
+    ):
+        ws.diff()
+    with (
+        patch("shutil.copy2", side_effect=PermissionError("denied")),
+        pytest.raises(WorkspaceError, match="denied"),
+        Workspace(tmp_path, mode="copy"),
+    ):
+        pass
+
+
+@pytest.mark.parametrize("ignored", ["build/cache", "nested/mod.pyc"])
+def test_rollback_protects_ignored_files(tmp_path: Path, ignored: str) -> None:
+    """回滚同名目录前，先验证忽略文件与其他受管文件都不会被部分删除。"""
+    target = tmp_path / "note"
+    target.write_bytes(b"old")
+    ws = Workspace(tmp_path)
+    target.unlink()
+    cache = target / ignored
+    cache.parent.mkdir(parents=True)
+    cache.write_bytes(b"cache")
+    added = ws.write_text("added.txt", "added")
+    with pytest.raises(WorkspaceError, match="note"):
+        ws.rollback()
+    assert cache.read_bytes() == b"cache"
+    assert added.read_bytes() == b"added"
+
+
+def test_apply_protects_ignored_files(tmp_path: Path) -> None:
+    """副本看不到源目录中的忽略文件，合回前应在源目录预检。"""
+    target = tmp_path / "note"
+    cache = target / ".basalt" / "memory.md"
+    cache.parent.mkdir(parents=True)
+    cache.write_bytes(b"keep")
+    managed = target / "managed.txt"
+    managed.write_bytes(b"original")
+    with Workspace(tmp_path, mode="copy") as ws:
+        ws.delete_file("note/managed.txt")
+        ws.write_text("note", "replacement")
+        with pytest.raises(WorkspaceError, match="note"):
+            ws.apply_to_source()
+    assert cache.read_bytes() == b"keep"
+    assert managed.read_bytes() == b"original"
+
+
+def test_recreated_copy_is_not_applied_or_cleaned(tmp_path: Path) -> None:
+    """副本被删除并原地重建时，即使文件系统复用 inode，也不能合回或清理新目录。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    note = source / "note.txt"
+    note.write_bytes(b"keep")
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    with patch("tempfile.mkdtemp", return_value=str(copy)), Workspace(source, mode="copy") as ws:
+        shutil.rmtree(copy)
+        copy.mkdir()
+        other = copy / "other.txt"
+        other.write_bytes(b"unrelated")
+        with pytest.raises(WorkspaceError):
+            ws.apply_to_source()
+    assert note.read_bytes() == b"keep"
+    assert not (source / "other.txt").exists()
+    assert other.read_bytes() == b"unrelated"
+
+
+def test_cli_recovers_from_scan_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """扫描失败应显示错误并继续接收命令，恢复后可以正常创建快照。"""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        OpenAICompatModel, "from_env", classmethod(lambda cls, environ: _StubModel([]))
+    )
+    inputs = iter(["/diff", "/snapshot", "/snapshot recovered", "exit"])
+    original = Path.read_bytes
+    note = tmp_path / "note.txt"
+    note.write_bytes(b"initial")
+
+    def read_denied(path: Path) -> bytes:
+        if path == note:
+            raise PermissionError("temporary failure")
+        return original(path)
+
+    def fake_input(_prompt: str = "") -> str:
+        cmd = next(inputs)
+        monkeypatch.setattr(
+            Path, "read_bytes", read_denied if cmd in ("/diff", "/snapshot") else original
+        )
+        return cmd
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    assert cli.main(["--cwd", str(tmp_path), "--color", "never"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("temporary failure") == 2
+    assert "Created snapshot 'snap_0002' (recovered" in out

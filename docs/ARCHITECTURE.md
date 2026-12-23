@@ -48,6 +48,12 @@ BasaltHarness 是一个智能体运行框架（Agent Harness）。模型可以�
 | [sandbox/](../src/basalt_harness/sandbox/) | 提供统一执行环境协议（`ExecutionEnvironment`）、多环境管理器（`EnvironmentManager`）、无状态本机后端（`LocalEnvironment`）与有状态终端后端（`ShellSession`、`ShellSessionManager`、`SessionLocalEnvironment`）。 |
 | [workspace.py](../src/basalt_harness/workspace.py) | 统一工作区路径边界、通用文件快照 / Diff / 回滚，以及 `worktree` / `copy` 隔离副本与合回。 |
 
+## 工作区与回滚
+
+交互模式启动时，CLI 为当前目录建立基线。目录遍历或受管文件读取失败时，`Workspace` 会中止操作，保留已有快照。`/snapshot`、`/diff` 和 `/rollback` 会显示错误，用户可以修复权限或路径问题后重试。
+
+隔离副本丢失或检测到目录被替换时，`apply_to_source()` 拒绝合回。回滚与合回在用文件替换目录前检查实际内容，遇到忽略目录或删除计划之外的文件就停止。具体边界见 [ADR-019](decisions/019-workspace-versioning-and-isolation.md)。
+
 ## 上下文与压缩
 
 [上下文管理接口](decisions/010-context-manager-skeleton.md)提供两个处理时机。

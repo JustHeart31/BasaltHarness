@@ -29,6 +29,13 @@
 5. **CLI 本地版本控制命令**：
    - 交互模式下惰性创建 `Workspace(workspace, mode="direct")` 并新增 `/diff`、`/snapshot [label]`、`/rollback [snapshot_id]`。
 
+## 快照完整性与删除边界
+
+- 目录遍历、文件检查、内容读取、大文件摘要计算或副本复制失败时抛出 `WorkspaceError`。只有成功读完全部受管文件才分配快照编号并登记快照。初始化基线失败时释放临时副本。
+- 扫描前后校验工作区根目录，合回前也检查源目录。支持 `O_DIRECTORY` 的平台在隔离副本存续期间持有目录描述符，防止删除重建后复用 inode。保留根目录并显式删除所有受管文件仍是有效变更。
+- 回滚和合回先检查全部待替换目录，包括快照忽略的内容。遇到忽略目录、目录符号链接或删除计划外的文件就拒绝操作。通过预检后只删除计划内文件，并用 `rmdir()` 逐层移除空目录。
+- 预检不提供跨文件事务，也不检测隔离期间源文件内容的并发修改。
+
 ## 备选方案与取舍
 
 - **仅依赖 `git diff` / `git checkout` 做回滚**：对非 Git 临时目录无效，也会混入用户原本未提交的改动；采用内存字节快照 + `difflib.unified_diff` 可通用于任意目录且精确可逆。
@@ -36,5 +43,5 @@
 
 ## 验证方式
 
-- `tests/unit/test_workspace.py`：离线验证路径/符号链接越界拦截、文件工具兼容、非 Git 快照/Diff/多步回滚（含二进制与大文件跳过）、`copy` 隔离 + `SessionLocalEnvironment` 联调 + `apply_to_source()`、`worktree` 真实创建/合回/清理与非 Git 降级，以及 CLI `/snapshot`、`/diff`、`/rollback`。
+- `tests/unit/test_workspace.py`：离线验证路径/符号链接越界拦截、文件工具兼容、非 Git 快照/Diff/多步回滚（含二进制与大文件摘要）、`copy` 隔离 + `SessionLocalEnvironment` 联调 + `apply_to_source()`、`worktree` 真实创建/合回/清理与非 Git 降级，以及 CLI `/snapshot`、`/diff`、`/rollback`。另覆盖副本丢失与重建、扫描失败、忽略文件保护和交互命令出错后恢复。
 - 运行 `./scripts/check.sh` 确认 `ruff`、`mypy --strict` 与全部离线单测通过。

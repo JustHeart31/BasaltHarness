@@ -1060,3 +1060,15 @@ def test_manager_save_and_delete_extension_index_same_scope_when_scope_is_none(
     deleted_meta = retriever.indexed_metas[0]
     assert deleted_meta.scope == "workspace"
     assert deleted_meta.extensions == ()
+
+
+def test_memory_save_optional_tags(tmp_path: Path) -> None:
+    """仅传必填字段即可保存，显式传入错误标签类型时仍须拒绝。"""
+    store = MarkdownMemoryStore(user_dir=tmp_path / "u", workspace_dir=tmp_path / "w")
+    tools = {tool.schema.name: tool for tool in create_memory_tools(MemoryManager(store=store))}
+    save = tools["memory_save"]
+    assert "Saved memory" in save.execute({"title": "Build", "content": "Run make"})
+    assert "Error: 'tags'" in save.execute({"title": "Bad", "content": "x", "tags": "ci"})
+    (record,) = store.list_records()
+    assert record.tags == ()
+    assert record.content == "Run make"

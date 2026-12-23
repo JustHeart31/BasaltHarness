@@ -415,7 +415,7 @@ class MemorySaveTool:
         if not isinstance(raw_summary, str):
             return "Error: 'summary' must be a string."
 
-        raw_tags = arguments.get("tags", ())
+        raw_tags = arguments.get("tags")
         tags: list[str] = []
         if raw_tags is not None:
             if not isinstance(raw_tags, list) or not all(isinstance(t, str) for t in raw_tags):

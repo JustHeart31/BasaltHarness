@@ -26,7 +26,7 @@
 3. **L3 独立扩展目录与 `memory_read_extension` 工具（`memory/tools.py` + `display.py`）**：
    - L3 文件位于 `<scope_dir>/<id>/<ext_name>`，校验 `validate_extension_name()` 防止路径穿越与隐藏文件，并复用 `contains_secret()` 拦截敏感凭据写入；删除记忆时联动清理其 L3 目录。
    - `memory_read` 仅返回 L1+L2 正文，有扩展时在末尾附清单提示；拆出独立工具 `memory_read_extension(memory_id, extension, scope?)` 按需读取单个附件。
-   - `memory_save` 增加可选 `extensions` 字段；CLI 新增 `/memory search --deep <query>` 与 `/memory ext <id> <name>`。
+   - `memory_save` 只要求 `title` 和 `content`，省略 `tags` 时按空标签列表保存，`extensions` 为可选字段；CLI 新增 `/memory search --deep <query>` 与 `/memory ext <id> <name>`。
 
 ## 备选方案与取舍
 

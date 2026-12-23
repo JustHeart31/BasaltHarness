@@ -2,12 +2,15 @@
 
 import contextlib
 import difflib
+import errno
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
-from collections.abc import Mapping
+import weakref
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,6 +90,52 @@ def _compute_unified_diff(rel_path: str, old_bytes: bytes | None, new_bytes: byt
     return "".join(lines).rstrip("\n")
 
 
+def _directory_id(path: Path) -> tuple[int, int]:
+    """校验根目录仍是实体目录，并返回用于识别目录替换的设备号与 inode。"""
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise WorkspaceError(f"Cannot access workspace directory '{path}': {exc}") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise WorkspaceError(f"Not a workspace directory: '{path}'.")
+    return info.st_dev, info.st_ino
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    """禁止 os.walk 静默跳过无法扫描的子树。"""
+    raise WorkspaceError(f"Cannot scan workspace: {exc}") from exc
+
+
+def _walk_managed(root: Path, ignore_dirs: frozenset[str]) -> Iterator[tuple[Path, list[Path]]]:
+    """让快照与隔离复制共用文件筛选规则，同时保留空目录。"""
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if d not in ignore_dirs)
+        files = []
+        for name in sorted(filenames):
+            path = current / name
+            if path.suffix.lower() in _DEFAULT_IGNORE_SUFFIXES:
+                continue
+            try:
+                resolved = path.resolve(strict=True)
+                if not resolved.is_relative_to(root):
+                    continue
+                info = path.stat()
+            except (OSError, RuntimeError) as exc:
+                # Python 3.13 之前，resolve 遇到循环链接会抛出 RuntimeError。
+                invalid_link = isinstance(exc, RuntimeError) or exc.errno in (
+                    errno.ENOENT,
+                    errno.ENOTDIR,
+                    errno.ELOOP,
+                )
+                if invalid_link and path.is_symlink():
+                    continue
+                raise WorkspaceError(f"Cannot inspect '{path}': {exc}") from exc
+            if stat.S_ISREG(info.st_mode):
+                files.append(path)
+        yield current, files
+
+
 def _cleanup_empty_parents(path: Path, stop_at: Path) -> None:
     """向上清理因删除文件产生的空目录，绝不删除 `stop_at` 根目录本身。"""
     current = path.parent
@@ -98,28 +147,53 @@ def _cleanup_empty_parents(path: Path, stop_at: Path) -> None:
         current = current.parent
 
 
-def _prepare_path_for_file_write(file_path: Path, root: Path) -> None:
-    """写入文件前清理路径上的类型冲突（如父级同名文件或目标同名目录/符号链接）。"""
-    rel = file_path.relative_to(root)
-    current = root
-    for part in rel.parts[:-1]:
-        current = current / part
-        if current.is_symlink():
-            try:
-                resolved = current.resolve()
-            except (OSError, RuntimeError) as exc:
-                raise WorkspaceError(f"Failed to resolve symlink '{current}': {exc}") from exc
-            if not resolved.is_relative_to(root):
-                raise WorkspaceError(f"Refusing to traverse escaping symlink: '{current}'.")
-            current.unlink()
-        elif current.exists() and not current.is_dir():
-            current.unlink()
+def _prepare_file_changes(
+    root: Path, removals: set[Path], writes: list[Path], ignore_dirs: frozenset[str]
+) -> None:
+    """先预检全部路径，再删除计划内文件。目录仅在确认已空后移除。"""
+    directories: list[Path] = []
+    try:
+        for path in [*removals, *writes]:
+            parent = root
+            for part in path.relative_to(root).parts[:-1]:
+                parent /= part
+                if parent.is_symlink():
+                    raise WorkspaceError(f"Refusing to traverse symlink '{parent}'.")
+                if parent.exists() and not parent.is_dir() and parent not in removals:
+                    raise WorkspaceError(f"Unexpected file blocking write: '{parent}'.")
 
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    if file_path.is_symlink():
-        file_path.unlink()
-    elif file_path.is_dir():
-        shutil.rmtree(file_path)
+        for path in writes:
+            if not path.is_dir():
+                continue
+            if path.is_symlink() or path.name in ignore_dirs:
+                raise WorkspaceError(f"Refusing to replace unmanaged directory '{path}'.")
+            # 检查真实目录的全部内容，不能沿用快照的忽略规则来隐藏冲突。
+            for current, dirs, files in os.walk(path, onerror=_raise_walk_error):
+                directory = Path(current)
+                directories.append(directory)
+                for name in dirs:
+                    child = directory / name
+                    if name in ignore_dirs or child.is_symlink():
+                        raise WorkspaceError(f"Refusing to remove unmanaged directory '{child}'.")
+                for name in files:
+                    if directory / name not in removals:
+                        raise WorkspaceError(
+                            f"Refusing to remove unmanaged file '{directory / name}'."
+                        )
+
+        for path in sorted(removals):
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+                _cleanup_empty_parents(path, root)
+        for directory in reversed(directories):
+            with contextlib.suppress(FileNotFoundError):
+                directory.rmdir()
+        for path in writes:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_symlink():
+                path.unlink()
+    except OSError as exc:
+        raise WorkspaceError(f"Cannot prepare workspace changes: {exc}") from exc
 
 
 def _run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -264,6 +338,7 @@ class Workspace:
             )
 
         self._source_root = source_root
+        self._source_id = _directory_id(source_root)
         self._mode: WorkspaceMode = mode
         self._ignore_dirs = ignore_dirs
         self._max_snapshot_file_bytes = max_snapshot_file_bytes
@@ -280,8 +355,21 @@ class Workspace:
         else:
             self._root, self._worktree_dir = self._create_worktree_workspace(source_root)
 
-        if auto_baseline:
-            self.snapshot(label="baseline")
+        self._root_id = _directory_id(self._root)
+        self._release_root: Callable[[], object] | None = None
+        try:
+            # POSIX 可能立即复用已删除目录的 inode。持有副本目录描述符直到关闭。
+            if self.is_isolated and hasattr(os, "O_DIRECTORY"):
+                try:
+                    fd = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY)
+                except OSError as exc:
+                    raise WorkspaceError(f"Cannot open workspace '{self._root}': {exc}") from exc
+                self._release_root = weakref.finalize(self, os.close, fd)
+            if auto_baseline:
+                self.snapshot(label="baseline")
+        except Exception:
+            self.close()
+            raise
 
     @classmethod
     def create_isolated(
@@ -311,23 +399,11 @@ class Workspace:
         """创建过滤忽略目录后的临时拷贝副本目录。"""
         tmp_dir = Path(tempfile.mkdtemp(prefix="basalt-ws-copy-")).resolve()
         try:
-            for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
-                current_dir = Path(dirpath)
-                dirnames[:] = sorted(d for d in dirnames if d not in ignore_dirs)
-                rel_dir = current_dir.relative_to(source_root)
-                target_dir = tmp_dir / rel_dir
+            for current_dir, files in _walk_managed(source_root, ignore_dirs):
+                target_dir = tmp_dir / current_dir.relative_to(source_root)
                 target_dir.mkdir(parents=True, exist_ok=True)
-                for filename in sorted(filenames):
-                    src_file = current_dir / filename
-                    if src_file.suffix.lower() in _DEFAULT_IGNORE_SUFFIXES:
-                        continue
-                    try:
-                        resolved_src = src_file.resolve()
-                        if not resolved_src.is_relative_to(source_root) or not src_file.is_file():
-                            continue
-                        shutil.copy2(src_file, target_dir / filename)
-                    except OSError:
-                        continue
+                for src_file in files:
+                    shutil.copy2(src_file, target_dir / src_file.name)
         except Exception as exc:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise WorkspaceError(f"Failed to create copy workspace: {exc}") from exc
@@ -425,6 +501,8 @@ class Workspace:
         """校验工作区尚未关闭，防止释放隔离目录后继续访问或误删源目录。"""
         if self._closed:
             raise WorkspaceError("Workspace is closed.")
+        if _directory_id(self._root) != self._root_id:
+            raise WorkspaceError(f"Workspace directory was replaced: '{self._root}'.")
 
     def resolve_path(self, raw_path: str | Path) -> Path:
         """解析路径并校验必须位于当前工作区内，禁止 ../ 或符号链接越界。"""
@@ -443,23 +521,13 @@ class Workspace:
     def list_files(self) -> tuple[str, ...]:
         """有序返回工作区内受管文件的 POSIX 相对路径（跳过忽略目录与越界符号链接）。"""
         self._ensure_open()
-        paths: list[str] = []
-        for dirpath, dirnames, filenames in os.walk(self._root, followlinks=False):
-            current_dir = Path(dirpath)
-            dirnames[:] = sorted(d for d in dirnames if d not in self._ignore_dirs)
-            for filename in sorted(filenames):
-                file_path = current_dir / filename
-                if file_path.suffix.lower() in _DEFAULT_IGNORE_SUFFIXES:
-                    continue
-                try:
-                    resolved = file_path.resolve()
-                    if not resolved.is_relative_to(self._root) or not file_path.is_file():
-                        continue
-                except (OSError, RuntimeError):
-                    continue
-                paths.append(file_path.relative_to(self._root).as_posix())
-        paths.sort()
-        return tuple(paths)
+        paths = [
+            path.relative_to(self._root).as_posix()
+            for _, files in _walk_managed(self._root, self._ignore_dirs)
+            for path in files
+        ]
+        self._ensure_open()
+        return tuple(sorted(paths))
 
     def _capture_files(self) -> tuple[dict[str, bytes], dict[str, LargeFileMeta]]:
         """扫描工作区受管文件：小文件缓存完整字节，超限大文件仅记录体积与流式 SHA-256。"""
@@ -476,8 +544,9 @@ class Workspace:
                     large_files[rel_path] = _hash_bytes(data)
                 else:
                     captured[rel_path] = data
-            except OSError:
-                continue
+            except OSError as exc:
+                raise WorkspaceError(f"Cannot capture '{rel_path}': {exc}") from exc
+        self._ensure_open()
         return captured, large_files
 
     def read_text(self, path: str | Path) -> str:
@@ -549,9 +618,9 @@ class Workspace:
     def snapshot(self, label: str = "") -> WorkspaceSnapshot:
         """拍摄当前工作区文件快照并返回只读 WorkspaceSnapshot。"""
         self._ensure_open()
+        files, large_files = self._capture_files()
         self._snapshot_seq += 1
         snapshot_id = f"snap_{self._snapshot_seq:04d}"
-        files, large_files = self._capture_files()
         snap = WorkspaceSnapshot(
             snapshot_id=snapshot_id,
             label=label.strip() or snapshot_id,
@@ -669,24 +738,14 @@ class Workspace:
                 f"max_snapshot_file_bytes and have no stored content: {listed}."
             )
 
-        # 先删除新增文件并清理空父目录，再写回基线文件，避免文件/目录同名互换触发 IsADirectoryError
-        for change in undone.changes:
-            if change.kind != "added":
-                continue
-            file_path = self._root / change.path
-            if file_path.is_symlink() or file_path.is_file():
-                file_path.unlink()
-                _cleanup_empty_parents(file_path, self._root)
-            elif file_path.is_dir():
-                shutil.rmtree(file_path)
-                _cleanup_empty_parents(file_path, self._root)
-
-        for change in undone.changes:
-            if change.kind == "added":
-                continue
-            file_path = self._root / change.path
-            original = target.files[change.path]
-            _prepare_path_for_file_write(file_path, self._root)
+        removals = {self._root / change.path for change in undone.added}
+        writes = {
+            self._root / change.path: target.files[change.path]
+            for change in undone.changes
+            if change.kind != "added"
+        }
+        _prepare_file_changes(self._root, removals, list(writes), self._ignore_dirs)
+        for file_path, original in writes.items():
             file_path.write_bytes(original)
 
         return undone
@@ -698,8 +757,8 @@ class Workspace:
             raise WorkspaceError(f"Refusing to write outside source workspace: '{rel_path}'.")
         try:
             resolved = norm.resolve()
-        except OSError:
-            resolved = norm
+        except (OSError, RuntimeError) as exc:
+            raise WorkspaceError(f"Cannot resolve source path '{rel_path}': {exc}") from exc
         if not resolved.is_relative_to(self._source_root):
             raise WorkspaceError(f"Refusing to write outside source workspace: '{rel_path}'.")
         return norm
@@ -710,24 +769,18 @@ class Workspace:
         if not self.is_isolated:
             raise WorkspaceError("apply_to_source() is only available for isolated workspaces.")
         ws_diff = self.diff()
+        if _directory_id(self._source_root) != self._source_id:
+            raise WorkspaceError(f"Source directory was replaced: '{self._source_root}'.")
 
-        resolved_targets = [
-            (change, self._resolve_source_target(change.path)) for change in ws_diff.changes
-        ]
-
-        # 先处理删除再处理写入，避免文件与同名目录互换时触发 IsADirectoryError
-        for change, src_target in resolved_targets:
-            if change.kind != "deleted":
-                continue
-            if src_target.is_symlink() or src_target.is_file():
-                src_target.unlink()
-                _cleanup_empty_parents(src_target, self._source_root)
-
-        for change, src_target in resolved_targets:
-            if change.kind == "deleted":
-                continue
-            src_file = self._root / change.path
-            _prepare_path_for_file_write(src_target, self._source_root)
+        removals = {self._resolve_source_target(change.path) for change in ws_diff.deleted}
+        writes = {
+            self._resolve_source_target(change.path): self._root / change.path
+            for change in ws_diff.changes
+            if change.kind != "deleted"
+        }
+        self._ensure_open()
+        _prepare_file_changes(self._source_root, removals, list(writes), self._ignore_dirs)
+        for src_target, src_file in writes.items():
             with src_file.open("rb") as src_fh, src_target.open("wb") as dst_fh:
                 shutil.copyfileobj(src_fh, dst_fh, length=_HASH_CHUNK_BYTES)
 
@@ -745,6 +798,16 @@ class Workspace:
 
         if self._mode == "direct":
             return
+        # 外部替换的同名目录不属于当前工作区，不能清理。
+        try:
+            if _directory_id(self._root) != self._root_id:
+                return
+        except WorkspaceError:
+            if self._mode == "copy" or self._root.exists() or self._root.is_symlink():
+                return
+        finally:
+            if self._release_root is not None:
+                self._release_root()
         if self._mode == "copy":
             shutil.rmtree(self._root, ignore_errors=True)
             return

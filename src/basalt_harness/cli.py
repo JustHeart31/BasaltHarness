@@ -383,11 +383,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 display.clear_screen()
                 continue
             if lowered == "/diff":
-                display.render_info(workspace_state.diff().format_summary(include_diff=True))
+                try:
+                    display.render_info(workspace_state.diff().format_summary(include_diff=True))
+                except WorkspaceError as exc:
+                    display.render_error(str(exc))
                 continue
             if lowered == "/snapshot" or lowered.startswith("/snapshot "):
                 label = user_input[len("/snapshot") :].strip()
-                snap = workspace_state.snapshot(label)
+                try:
+                    snap = workspace_state.snapshot(label)
+                except WorkspaceError as exc:
+                    display.render_error(str(exc))
+                    continue
                 display.render_info(
                     f"Created snapshot '{snap.snapshot_id}' ({snap.label}, {snap.file_count} files)."
                 )
