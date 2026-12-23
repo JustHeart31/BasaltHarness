@@ -143,8 +143,19 @@ from basalt_harness.types import (
     ToolCall,
     ToolSchema,
 )
+from basalt_harness.workspace import (
+    DEFAULT_IGNORE_DIRS,
+    FileChange,
+    FileChangeKind,
+    Workspace,
+    WorkspaceDiff,
+    WorkspaceError,
+    WorkspaceMode,
+    WorkspaceSnapshot,
+)
 
 __all__ = [
+    "DEFAULT_IGNORE_DIRS",
     "DEFAULT_MAX_STEPS",
     "DEFAULT_SYSTEM_PROMPT",
     "QWEN3_6_27B_PROFILE",
@@ -174,6 +185,8 @@ __all__ = [
     "ExecutionRequest",
     "ExecutionResult",
     "ExtractiveSummarizer",
+    "FileChange",
+    "FileChangeKind",
     "HookRegistry",
     "KeywordMemoryRetriever",
     "LoadSkillTool",
@@ -252,6 +265,11 @@ __all__ = [
     "TrajectoryMetrics",
     "TrajectoryTracker",
     "TurnMetrics",
+    "Workspace",
+    "WorkspaceDiff",
+    "WorkspaceError",
+    "WorkspaceMode",
+    "WorkspaceSnapshot",
     "WriteFileTool",
     "__version__",
     "apply_tool_result_budget",

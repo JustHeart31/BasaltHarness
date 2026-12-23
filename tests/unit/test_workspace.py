@@ -1,0 +1,283 @@
+"""Workspace 文件与版本管理模块（路径边界、快照/Diff/回滚、copy/worktree 隔离）离线测试。"""
+
+import shutil
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from basalt_harness import (
+    EditFileTool,
+    EnvironmentConfig,
+    EnvironmentManager,
+    ModelResponse,
+    ReadFileTool,
+    SessionLocalEnvironment,
+    Workspace,
+    WorkspaceError,
+    WriteFileTool,
+    cli,
+)
+from basalt_harness.models.openai_compat import OpenAICompatModel
+from basalt_harness.types import Message, ToolSchema
+
+
+class _StubModel:
+    """确定性离线 Fake 模型。"""
+
+    def __init__(self, responses: list[ModelResponse]) -> None:
+        self.model = "stub-model"
+        self._responses = list(responses)
+
+    def generate(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSchema] = (),
+    ) -> ModelResponse:
+        return self._responses.pop(0)
+
+
+def _git(repo: Path, *args: str) -> None:
+    """在测试临时仓库执行 git 命令（使用局部作者信息，不依赖用户全局 git 配置）。"""
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Basalt Test",
+            "-c",
+            "user.email=test@basalt.local",
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}"
+
+
+def test_workspace_boundary_symlinks_and_file_tools_integration(tmp_path: Path) -> None:
+    """验证路径边界拦截（含符号链接越界）及文件工具直接接收 Workspace 实例。"""
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "escape_link.txt").symlink_to(outside)
+
+    with pytest.raises(WorkspaceError, match="does not exist"):
+        Workspace(tmp_path / "missing")
+    with pytest.raises(ValueError, match="Invalid workspace mode"):
+        Workspace(root, mode="invalid")  # type: ignore[arg-type]
+
+    ws = Workspace(root)
+    with pytest.raises(WorkspaceError, match="escapes workspace"):
+        ws.resolve_path("../outside.txt")
+    with pytest.raises(WorkspaceError, match="escapes workspace"):
+        ws.resolve_path(str(outside))
+    with pytest.raises(WorkspaceError, match="escapes workspace"):
+        ws.resolve_path("escape_link.txt")
+
+    # 指向工作区外的符号链接不出现在受管文件清单中
+    assert ws.list_files() == ()
+
+    # 文件三件套直接兼容传入 Workspace 对象
+    writer = WriteFileTool(workspace=ws)
+    editor = EditFileTool(workspace=ws)
+    reader = ReadFileTool(workspace=ws)
+
+    assert "Wrote " in writer.execute({"path": "src/app.py", "content": "x = 1\n"})
+    assert "Replaced 1" in editor.execute(
+        {"path": "src/app.py", "old_text": "x = 1", "new_text": "x = 2"}
+    )
+    read_out = reader.execute({"path": "src/app.py"})
+    assert "1: x = 2" in read_out
+    assert "escapes workspace" in reader.execute({"path": "../outside.txt"})
+
+
+def test_workspace_snapshots_diff_and_rollback_without_git(tmp_path: Path) -> None:
+    """非 Git 目录下应支持多快照、added/modified/deleted diff、二进制与大文件处理及精确回滚。"""
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "keep.txt").write_text("line1\nline2\n", encoding="utf-8")
+    (root / "remove_me.txt").write_text("bye\n", encoding="utf-8")
+    (root / "bin.dat").write_bytes(b"\x00\x01\x02")
+    # 超过快照上限的大文件会被忽略，不计入 diff
+    (root / "huge.bin").write_bytes(b"X" * 2048)
+
+    ws = Workspace(root, max_snapshot_file_bytes=1024)
+    base_snap = ws.snapshots[0]
+    assert base_snap.label == "baseline"
+    assert not ws.diff().has_changes
+
+    # 修改、删除、新增及二进制修改
+    ws.write_text("keep.txt", "line1\nline2-updated\n")
+    ws.delete_file("remove_me.txt")
+    ws.write_text("nested/new.txt", "brand new\n")
+    (root / "bin.dat").write_bytes(b"\x00\xff\x02")
+
+    mid_snap = ws.snapshot("mid")
+    ws.write_text("keep.txt", "line1\nline2-v3\n")
+    ws.write_text("temp/only_after_mid.txt", "temporary\n")
+
+    diff_from_base = ws.diff(base_snap.snapshot_id)
+    assert [c.path for c in diff_from_base.added] == ["nested/new.txt", "temp/only_after_mid.txt"]
+    assert [c.path for c in diff_from_base.modified] == ["bin.dat", "keep.txt"]
+    assert [c.path for c in diff_from_base.deleted] == ["remove_me.txt"]
+
+    summary = diff_from_base.format_summary(include_diff=True)
+    assert "+line2-v3" in summary
+    assert "(binary file changed)" in summary
+
+    # 默认回滚到最新快照（mid）：撤销 v3 修改并删除 temp/only_after_mid.txt 与空目录
+    undone_mid = ws.rollback()
+    assert undone_mid.base_snapshot_id == mid_snap.snapshot_id
+    assert ws.read_text("keep.txt") == "line1\nline2-updated\n"
+    assert not (root / "temp").exists()
+    assert (root / "nested" / "new.txt").is_file()
+
+    # 回滚到基线快照：彻底还原全部变更并清理新增目录
+    ws.rollback(base_snap.snapshot_id)
+    assert ws.read_text("keep.txt") == "line1\nline2\n"
+    assert ws.read_text("remove_me.txt") == "bye\n"
+    assert (root / "bin.dat").read_bytes() == b"\x00\x01\x02"
+    assert not (root / "nested").exists()
+    assert not ws.diff().has_changes
+
+    with pytest.raises(WorkspaceError, match="Unknown snapshot"):
+        ws.rollback("snap_9999")
+    with pytest.raises(WorkspaceError, match="only available for isolated"):
+        ws.apply_to_source()
+
+
+def test_workspace_copy_isolation_apply_and_session_shell_integration(tmp_path: Path) -> None:
+    """copy 隔离副本中的文件与 shell 改动不影响源目录，apply_to_source 后精确合回并自动清理。"""
+    source = tmp_path / "src_repo"
+    source.mkdir()
+    (source / "a.txt").write_text("orig-a\n", encoding="utf-8")
+    (source / "drop.txt").write_text("to-drop\n", encoding="utf-8")
+    (source / ".transcripts").mkdir()
+    (source / ".transcripts" / "old.json").write_text("{}", encoding="utf-8")
+
+    with Workspace.create_isolated(source, prefer_worktree=True) as ws:
+        assert ws.mode == "copy"
+        assert ws.is_isolated is True
+        isolated_root = ws.root
+        assert isolated_root != source.resolve()
+        # 忽略目录不会被拷贝
+        assert not (isolated_root / ".transcripts").exists()
+
+        # 与 SessionLocalEnvironment 联调：所有命令仅作用在隔离副本
+        with EnvironmentManager(base_config=EnvironmentConfig(workspace=ws.root)) as env_mgr:
+            env_mgr.register_factory("session", SessionLocalEnvironment, default=True)
+            res = env_mgr.execute("echo updated > a.txt && rm drop.txt && echo added > b.txt")
+            assert res.ok is True
+
+        # 合回前源目录丝毫未变
+        assert (source / "a.txt").read_text(encoding="utf-8") == "orig-a\n"
+        assert (source / "drop.txt").is_file()
+        assert not (source / "b.txt").exists()
+
+        applied = ws.apply_to_source()
+        assert {c.path for c in applied.changes} == {"a.txt", "b.txt", "drop.txt"}
+        assert (source / "a.txt").read_text(encoding="utf-8") == "updated\n"
+        assert (source / "b.txt").read_text(encoding="utf-8") == "added\n"
+        assert not (source / "drop.txt").exists()
+
+    assert ws.is_closed is True
+    assert not isolated_root.exists()
+    # 源目录完好
+    assert source.is_dir()
+
+
+def test_workspace_worktree_mode_isolation_apply_and_cleanup(tmp_path: Path) -> None:
+    """Git 仓库下应支持真实 worktree 隔离、合回与关闭清理；非 Git 目录显式指定抛错。"""
+    if shutil.which("git") is None:
+        pytest.skip("git executable is not available")
+
+    non_git = tmp_path / "plain"
+    non_git.mkdir()
+    with pytest.raises(WorkspaceError, match="not a git repository"):
+        Workspace(non_git, mode="worktree")
+
+    repo = tmp_path / "git_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    (repo / "README.md").write_text("hello git\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "initial")
+
+    with Workspace.create_isolated(repo, prefer_worktree=True) as ws:
+        assert ws.mode == "worktree"
+        wt_root = ws.root
+        assert wt_root.is_dir()
+        assert wt_root != repo.resolve()
+
+        ws.write_text("README.md", "hello worktree\n")
+        ws.write_text("new_mod.py", "VALUE = 42\n")
+        assert (repo / "README.md").read_text(encoding="utf-8") == "hello git\n"
+        assert not (repo / "new_mod.py").exists()
+
+        applied = ws.apply_to_source()
+        assert {c.path for c in applied.changes} == {"README.md", "new_mod.py"}
+        assert (repo / "README.md").read_text(encoding="utf-8") == "hello worktree\n"
+        assert (repo / "new_mod.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+
+    assert not wt_root.exists()
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert str(wt_root) not in proc.stdout
+
+
+def test_cli_interactive_snapshot_diff_and_rollback_commands(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """交互 CLI 应支持 /snapshot、/diff 与 /rollback 本地版本控制命令。"""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    workspace = tmp_path / "proj"
+    workspace.mkdir()
+    note = workspace / "note.txt"
+    note.write_text("v1\n", encoding="utf-8")
+    monkeypatch.chdir(workspace)
+
+    monkeypatch.setattr(
+        OpenAICompatModel,
+        "from_env",
+        classmethod(lambda cls, environ: _StubModel([])),
+    )
+
+    mutated = False
+
+    def _fake_input(_prompt: str = "") -> str:
+        nonlocal mutated
+        cmd = next(inputs)
+        if cmd == "/diff" and not mutated:
+            # 仅在第一次 /diff 之前模拟一次文件修改
+            note.write_text("v2\n", encoding="utf-8")
+            mutated = True
+        return cmd
+
+    inputs = iter(
+        [
+            "/snapshot before-edit",
+            "/diff",
+            "/rollback snap_0002",
+            "/diff",
+            "exit",
+        ]
+    )
+    monkeypatch.setattr("builtins.input", _fake_input)
+
+    assert cli.main(["--cwd", str(workspace), "--color", "never"]) == 0
+    out = capsys.readouterr().out
+    assert "Created snapshot 'snap_0002' (before-edit" in out
+    assert "+v2" in out
+    assert "Rolled back to 'snap_0002'" in out
+    assert note.read_text(encoding="utf-8") == "v1\n"

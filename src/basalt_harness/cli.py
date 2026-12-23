@@ -30,6 +30,7 @@ from basalt_harness.subagent import SubagentRunner
 from basalt_harness.todo import TodoStopHook, TodoStore
 from basalt_harness.tools import create_default_tool_handler
 from basalt_harness.types import TokenUsage
+from basalt_harness.workspace import Workspace, WorkspaceError
 
 
 def _model_environment() -> dict[str, str]:
@@ -270,6 +271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             memory_count=memory_count,
         )
 
+        workspace_state = Workspace(workspace, mode="direct")
         turns = 0
         total_steps = 0
         total_tool_calls = 0
@@ -317,6 +319,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                 continue
             if lowered == "/clear":
                 display.clear_screen()
+                continue
+            if lowered == "/diff":
+                display.render_info(workspace_state.diff().format_summary(include_diff=True))
+                continue
+            if lowered == "/snapshot" or lowered.startswith("/snapshot "):
+                label = user_input[len("/snapshot") :].strip()
+                snap = workspace_state.snapshot(label)
+                display.render_info(
+                    f"Created snapshot '{snap.snapshot_id}' ({snap.label}, {snap.file_count} files)."
+                )
+                continue
+            if lowered == "/rollback" or lowered.startswith("/rollback "):
+                snap_id = user_input[len("/rollback") :].strip() or None
+                try:
+                    undone = workspace_state.rollback(snap_id)
+                except WorkspaceError as exc:
+                    display.render_error(str(exc))
+                else:
+                    if not undone.has_changes:
+                        display.render_info(
+                            f"Already matches snapshot '{undone.base_snapshot_id}'."
+                        )
+                    else:
+                        display.render_info(
+                            f"Rolled back to '{undone.base_snapshot_id}':\n"
+                            f"{undone.format_summary()}"
+                        )
                 continue
 
             memory_resolution = resolve_memory_slash_command(user_input, memory_manager)

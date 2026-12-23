@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from basalt_harness.types import ToolSchema
+from basalt_harness.workspace import Workspace
 
 _READ_FILE_SCHEMA = ToolSchema(
     name="read_file",
@@ -105,7 +106,10 @@ def _truncate(text: str, max_chars: int) -> str:
     return f"{text[:head]}\n... [truncated {omitted} chars] ...\n{text[-tail:]}"
 
 
-def _resolve_path(raw_path: Any, workspace: Path | None) -> tuple[Path | None, str | None]:
+def _resolve_path(
+    raw_path: Any,
+    workspace: Path | Workspace | None,
+) -> tuple[Path | None, str | None]:
     """校验并解析文件路径；若配置了 workspace，则禁止访问工作区外路径。"""
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None, "Error: 'path' must be a non-empty string."
@@ -114,7 +118,7 @@ def _resolve_path(raw_path: Any, workspace: Path | None) -> tuple[Path | None, s
     if workspace is None:
         return candidate.resolve(), None
 
-    root = workspace.expanduser().resolve()
+    root = workspace.root if isinstance(workspace, Workspace) else workspace.expanduser().resolve()
     target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
     if not target.is_relative_to(root):
         return None, f"Error: path '{raw_path}' escapes workspace '{root}'."
@@ -148,7 +152,7 @@ def _read_utf8_text(target: Path) -> tuple[str | None, str | None]:
 class ReadFileTool:
     """按行范围读取 UTF-8 文本文件，附带行号与截断保护。"""
 
-    workspace: Path | None = None
+    workspace: Path | Workspace | None = None
     max_output_chars: int = 12_000
     default_max_lines: int = 200
     _schema: ToolSchema = field(default=_READ_FILE_SCHEMA, init=False, repr=False)
@@ -217,7 +221,7 @@ class ReadFileTool:
 class WriteFileTool:
     """创建或覆写 UTF-8 文本文件，自动创建缺失的父目录。"""
 
-    workspace: Path | None = None
+    workspace: Path | Workspace | None = None
     _schema: ToolSchema = field(default=_WRITE_FILE_SCHEMA, init=False, repr=False)
 
     @property
@@ -252,7 +256,7 @@ class WriteFileTool:
 class EditFileTool:
     """对已存在的 UTF-8 文本文件执行精确文本替换。"""
 
-    workspace: Path | None = None
+    workspace: Path | Workspace | None = None
     _schema: ToolSchema = field(default=_EDIT_FILE_SCHEMA, init=False, repr=False)
 
     @property
