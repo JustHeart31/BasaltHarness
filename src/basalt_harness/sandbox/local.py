@@ -65,6 +65,8 @@ def build_sanitized_env(
 class LocalEnvironment:
     """基于本机子进程组的 ExecutionEnvironment 实现。"""
 
+    is_stateful: bool = False
+
     def __init__(
         self,
         *,

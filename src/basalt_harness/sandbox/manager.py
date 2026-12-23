@@ -59,6 +59,20 @@ class EnvironmentManager:
         """返回当前默认环境名称；尚未注册环境时为 None。"""
         return self._default_name
 
+    def is_stateful(self, env_name: str | None = None) -> bool:
+        """无副作用探测目标环境（未指定时取默认环境）是否为有状态持久会话。"""
+        target = self._default_name if env_name is None else env_name
+        if target is None:
+            return False
+        entry = self._entries.get(target)
+        if entry is None:
+            return False
+        if entry.instance is not None:
+            return bool(getattr(entry.instance, "is_stateful", False))
+        if entry.factory is not None:
+            return bool(getattr(entry.factory, "is_stateful", False))
+        return False
+
     def _validate_new_name(self, name: str) -> str:
         cleaned = name.strip()
         if not cleaned:

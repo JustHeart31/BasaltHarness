@@ -1,11 +1,14 @@
-"""基础文本文件操作工具集：`read_file`、`write_file`、`edit_file`。"""
+"""基础文本文件与只读探索工具集：`read_file`、`list_dir`、`search_files`、`write_file`、`edit_file`。"""
 
+import fnmatch
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from basalt_harness.types import ToolSchema
-from basalt_harness.workspace import Workspace
+from basalt_harness.workspace import DEFAULT_IGNORE_DIRS, Workspace
 
 _READ_FILE_SCHEMA = ToolSchema(
     name="read_file",
@@ -89,6 +92,77 @@ _EDIT_FILE_SCHEMA = ToolSchema(
         "additionalProperties": False,
     },
 )
+
+_LIST_DIR_SCHEMA = ToolSchema(
+    name="list_dir",
+    description=(
+        "List files and subdirectories inside a workspace directory (read-only). "
+        "Use this to discover paths before calling read_file instead of guessing filenames."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Directory path to list (defaults to '.' workspace root).",
+            },
+            "recursive": {
+                "type": "boolean",
+                "description": "Whether to list entries recursively (skips common cache/VCS dirs).",
+            },
+            "max_entries": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000,
+                "description": "Maximum number of entries to return (default 200).",
+            },
+        },
+        "additionalProperties": False,
+    },
+)
+
+_SEARCH_FILES_SCHEMA = ToolSchema(
+    name="search_files",
+    description=(
+        "Search UTF-8 text files inside the workspace for a literal text or regex pattern "
+        "(read-only). Returns matching file paths, 1-based line numbers, and line excerpts."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "description": "Non-empty literal substring or regular expression to search for.",
+            },
+            "path": {
+                "type": "string",
+                "description": "File or directory to search (defaults to '.' workspace root).",
+            },
+            "glob": {
+                "type": "string",
+                "description": "Optional filename or relative-path glob filter (e.g. '*.py').",
+            },
+            "is_regex": {
+                "type": "boolean",
+                "description": "Interpret pattern as a regular expression instead of literal text.",
+            },
+            "case_sensitive": {
+                "type": "boolean",
+                "description": "Whether matching is case-sensitive (default true).",
+            },
+            "max_matches": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 500,
+                "description": "Maximum number of matching lines to return (default 100).",
+            },
+        },
+        "required": ["pattern"],
+        "additionalProperties": False,
+    },
+)
+
+_MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
 
 
 def _is_positive_int(value: Any) -> bool:
@@ -307,3 +381,220 @@ class EditFileTool:
             return f"Error writing '{target}': {exc}"
 
         return f"Replaced {replaced_count} occurrence(s) in '{target}'."
+
+
+@dataclass(slots=True)
+class ListDirTool:
+    """只读列目录工具，遵守工作区边界并跳过常见缓存与 VCS 目录。"""
+
+    workspace: Path | Workspace | None = None
+    max_output_chars: int = 12_000
+    default_max_entries: int = 200
+    _schema: ToolSchema = field(default=_LIST_DIR_SCHEMA, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.max_output_chars <= 0:
+            raise ValueError("max_output_chars must be positive")
+        if self.default_max_entries <= 0:
+            raise ValueError("default_max_entries must be positive")
+
+    @property
+    def schema(self) -> ToolSchema:
+        """返回 list_dir 工具的 Schema 定义。"""
+        return self._schema
+
+    def execute(self, arguments: dict[str, Any]) -> str:
+        """列出目标目录下的子目录与文件。"""
+        raw_path = arguments.get("path", ".")
+        target, err = _resolve_path(raw_path, self.workspace)
+        if err is not None or target is None:
+            return err or "Error: invalid path."
+
+        raw_recursive = arguments.get("recursive", False)
+        if not isinstance(raw_recursive, bool):
+            return "Error: 'recursive' must be a boolean."
+
+        raw_max = arguments.get("max_entries")
+        if raw_max is not None and not _is_positive_int(raw_max):
+            return "Error: 'max_entries' must be a positive integer."
+        limit = min(1000, raw_max) if raw_max is not None else self.default_max_entries
+
+        if not target.exists():
+            return f"Error: directory not found: '{target}'."
+        if not target.is_dir():
+            return f"Error: '{target}' is not a directory."
+
+        entries: list[str] = []
+        total_found = 0
+        try:
+            if not raw_recursive:
+                children = sorted(
+                    target.iterdir(),
+                    key=lambda p: (not p.is_dir(), p.name.lower()),
+                )
+                for child in children:
+                    total_found += 1
+                    if len(entries) >= limit:
+                        continue
+                    if child.is_dir():
+                        entries.append(f"{child.name}/")
+                    else:
+                        try:
+                            size = child.stat().st_size
+                            entries.append(f"{child.name} ({size} bytes)")
+                        except OSError:
+                            entries.append(child.name)
+            else:
+                for dirpath, dirnames, filenames in os.walk(target):
+                    dirnames[:] = sorted(d for d in dirnames if d not in DEFAULT_IGNORE_DIRS)
+                    rel_dir = Path(dirpath).relative_to(target)
+                    for dname in dirnames:
+                        total_found += 1
+                        if len(entries) < limit:
+                            rel_entry = (rel_dir / dname).as_posix()
+                            entries.append(f"{rel_entry}/")
+                    for fname in sorted(filenames):
+                        total_found += 1
+                        if len(entries) < limit:
+                            rel_entry = (rel_dir / fname).as_posix()
+                            entries.append(rel_entry)
+        except OSError as exc:
+            return f"Error listing '{target}': {exc}"
+
+        if total_found == 0:
+            return f"directory: {target} (empty)"
+
+        header = f"directory: {target} (showing {len(entries)} of {total_found} entries)"
+        parts = [header, *entries]
+        if total_found > len(entries):
+            omitted = total_found - len(entries)
+            parts.append(f"... [{omitted} more entries; narrow path or increase max_entries]")
+        return _truncate("\n".join(parts), self.max_output_chars)
+
+
+@dataclass(slots=True)
+class SearchFilesTool:
+    """只读文本搜索工具，支持字面量/正则匹配、glob 过滤与工作区边界校验。"""
+
+    workspace: Path | Workspace | None = None
+    max_output_chars: int = 12_000
+    default_max_matches: int = 100
+    _schema: ToolSchema = field(default=_SEARCH_FILES_SCHEMA, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.max_output_chars <= 0:
+            raise ValueError("max_output_chars must be positive")
+        if self.default_max_matches <= 0:
+            raise ValueError("default_max_matches must be positive")
+
+    @property
+    def schema(self) -> ToolSchema:
+        """返回 search_files 工具的 Schema 定义。"""
+        return self._schema
+
+    def execute(self, arguments: dict[str, Any]) -> str:
+        """在指定文件或目录内搜索匹配行并返回文件路径与 1-based 行号。"""
+        raw_pattern = arguments.get("pattern")
+        if not isinstance(raw_pattern, str) or not raw_pattern:
+            return "Error: 'pattern' must be a non-empty string."
+
+        raw_path = arguments.get("path", ".")
+        target, err = _resolve_path(raw_path, self.workspace)
+        if err is not None or target is None:
+            return err or "Error: invalid path."
+
+        raw_glob = arguments.get("glob")
+        if raw_glob is not None and (not isinstance(raw_glob, str) or not raw_glob.strip()):
+            return "Error: 'glob' must be a non-empty string when provided."
+        glob_pattern = raw_glob.strip() if isinstance(raw_glob, str) else None
+
+        is_regex = arguments.get("is_regex", False)
+        if not isinstance(is_regex, bool):
+            return "Error: 'is_regex' must be a boolean."
+
+        case_sensitive = arguments.get("case_sensitive", True)
+        if not isinstance(case_sensitive, bool):
+            return "Error: 'case_sensitive' must be a boolean."
+
+        raw_max = arguments.get("max_matches")
+        if raw_max is not None and not _is_positive_int(raw_max):
+            return "Error: 'max_matches' must be a positive integer."
+        limit = min(500, raw_max) if raw_max is not None else self.default_max_matches
+
+        if not target.exists():
+            return f"Error: path not found: '{target}'."
+
+        compiled: re.Pattern[str] | None = None
+        if is_regex:
+            flags = 0 if case_sensitive else re.IGNORECASE
+            try:
+                compiled = re.compile(raw_pattern, flags)
+            except re.error as exc:
+                return f"Error: invalid regular expression: {exc}"
+        needle = raw_pattern if case_sensitive else raw_pattern.lower()
+
+        files_to_scan: list[tuple[Path, str]] = []
+        if target.is_file():
+            files_to_scan.append((target, target.name))
+        elif target.is_dir():
+            for dirpath, dirnames, filenames in os.walk(target):
+                dirnames[:] = sorted(d for d in dirnames if d not in DEFAULT_IGNORE_DIRS)
+                rel_dir = Path(dirpath).relative_to(target)
+                for fname in sorted(filenames):
+                    full = Path(dirpath) / fname
+                    rel_posix = (rel_dir / fname).as_posix()
+                    if glob_pattern is not None and not (
+                        fnmatch.fnmatch(fname, glob_pattern)
+                        or fnmatch.fnmatch(rel_posix, glob_pattern)
+                    ):
+                        continue
+                    files_to_scan.append((full, rel_posix))
+        else:
+            return f"Error: '{target}' is not a regular file or directory."
+
+        matches: list[str] = []
+        matched_files: set[str] = set()
+        truncated_matches = False
+
+        for file_path, display_path in files_to_scan:
+            try:
+                if file_path.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+                    continue
+                raw_bytes = file_path.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw_bytes:
+                continue
+            try:
+                text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                hit = (
+                    compiled.search(line) is not None
+                    if compiled is not None
+                    else (needle in (line if case_sensitive else line.lower()))
+                )
+                if not hit:
+                    continue
+                if len(matches) >= limit:
+                    truncated_matches = True
+                    break
+                matched_files.add(display_path)
+                excerpt = line if len(line) <= 200 else f"{line[:199]}…"
+                matches.append(f"{display_path}:{lineno}: {excerpt}")
+            if truncated_matches:
+                break
+
+        if not matches:
+            return f"No matches for '{raw_pattern}' in '{target}'."
+
+        header = (
+            f"Matches for '{raw_pattern}' in {target} "
+            f"({len(matches)} matches across {len(matched_files)} files):"
+        )
+        parts = [header, *matches]
+        if truncated_matches:
+            parts.append(f"... [reached max_matches={limit}; narrow path or glob to see more]")
+        return _truncate("\n".join(parts), self.max_output_chars)

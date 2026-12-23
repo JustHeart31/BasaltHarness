@@ -171,9 +171,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         memory_manager = MemoryManager(store=memory_store)
 
+    compaction_config = CompactionConfig(transcript_dir=workspace / ".transcripts")
+    # 启用 ContextCompactor 时放宽工具与 PostToolHook 硬截断上限，
+    # 让超大单条输出流向 Step 1 (tool_result_budget) 无损落盘至 .transcripts/
+    compactor_tool_ceiling = max(12_000, compaction_config.tool_result_max_chars * 4)
+
     hooks = HookRegistry(
         pre_tool=[PermissionPreToolHook()],
-        post_tool=[OutputFormatPostToolHook()],
+        post_tool=[OutputFormatPostToolHook(max_chars=compactor_tool_ceiling)],
         stop=[TodoStopHook(todo_store)],
     )
     environment_manager = EnvironmentManager(base_config=EnvironmentConfig(workspace=workspace))
@@ -198,9 +203,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 skill_loader=active_skill_loader,
                 memory_manager=memory_manager,
                 transcript_dir=workspace / ".transcripts",
+                compaction_config=compaction_config,
                 environment_manager=environment_manager,
                 # 子 Agent 固定走无状态 local，避免 cd/export 污染主 Agent 的有状态终端
                 environment_name="local",
+                max_tool_output_chars=compactor_tool_ceiling,
             )
         tool_handler = create_default_tool_handler(
             workspace=args.cwd,
@@ -210,13 +217,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             memory_manager=memory_manager,
             subagent_runner=subagent_runner,
             environment_manager=environment_manager,
+            max_tool_output_chars=compactor_tool_ceiling,
         )
-        compactor = ContextCompactor(CompactionConfig(transcript_dir=workspace / ".transcripts"))
+        compactor = ContextCompactor(compaction_config)
+        session_note = (
+            "\nThe bash tool runs in a persistent shell session: working directory (cd) "
+            "and exported environment variables persist across calls."
+            if args.env == "session"
+            else ""
+        )
         agent = BasaltAgent(
             model=model,
             system_prompt=(
                 DEFAULT_SYSTEM_PROMPT
                 + "\nBash and file tools share the workspace root. Use relative paths from there."
+                + session_note
             ),
             tool_handler=tool_handler,
             skill_loader=active_skill_loader,

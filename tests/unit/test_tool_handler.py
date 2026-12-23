@@ -111,7 +111,15 @@ def test_create_default_tool_handler_registers_core_tools(tmp_path: Path) -> Non
     """默认工厂应注册 bash 与文件操作三件套并绑定工作区。"""
     handler = create_default_tool_handler(workspace=tmp_path)
 
-    assert handler.names == ("bash", "read_file", "write_file", "edit_file", "todo_write")
+    assert handler.names == (
+        "bash",
+        "read_file",
+        "list_dir",
+        "search_files",
+        "write_file",
+        "edit_file",
+        "todo_write",
+    )
     out = handler.handle(
         ToolCall(
             id="w1",
@@ -192,3 +200,49 @@ def test_handle_with_status_marks_bash_nonzero_exit_as_error() -> None:
     )
     assert echo_is_error is False
     assert seen_flags == [True, False, False]
+
+
+def test_compactor_ceiling_allows_large_tool_result_to_offload_losslessly(tmp_path: Path) -> None:
+    """放宽工具与 PostToolHook 截断上限后，超大单条输出应直达 Step 1 无损落盘而非在 12k 被硬截断。"""
+    from basalt_harness import (
+        CompactionConfig,
+        ContextCompactor,
+        HookRegistry,
+        OutputFormatPostToolHook,
+        ToolCall,
+    )
+
+    big_log = tmp_path / "big.log"
+    big_content = "\n".join(f"line {i:04d} " + ("X" * 80) for i in range(600))
+    big_log.write_text(big_content, encoding="utf-8")
+    assert len(big_content) > 45_000
+
+    config = CompactionConfig(transcript_dir=tmp_path / ".transcripts")
+    ceiling = config.tool_result_max_chars * 4
+    hooks = HookRegistry(post_tool=[OutputFormatPostToolHook(max_chars=ceiling)])
+    handler = create_default_tool_handler(
+        workspace=tmp_path,
+        hooks=hooks,
+        max_tool_output_chars=ceiling,
+    )
+
+    out, is_error = handler.handle_with_status(
+        ToolCall(
+            id="r1",
+            name="read_file",
+            arguments={"path": "big.log", "start_line": 1, "end_line": 600},
+        )
+    )
+    assert is_error is False
+    assert "... [truncated " not in out
+    assert len(out) > config.tool_result_max_chars
+
+    messages: list[Message] = [
+        {"role": "user", "content": "read big.log"},
+        {"role": "tool", "tool_call_id": "r1", "content": out},
+    ]
+    report = ContextCompactor(config).prepare(messages)
+    assert report.offloaded_tool_results == 1
+    assert len(report.transcript_paths) == 1
+    assert report.transcript_paths[0].is_file()
+    assert "[Tool result offloaded to " in str(messages[-1]["content"])

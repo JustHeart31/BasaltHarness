@@ -30,6 +30,16 @@ _BASH_SCHEMA = ToolSchema(
     },
 )
 
+_STATEFUL_BASH_SCHEMA = ToolSchema(
+    name="bash",
+    description=(
+        "Execute a shell command in a persistent bash session and return its exit code, "
+        "stdout, and stderr. Working directory (cd) and exported environment variables "
+        "persist across calls."
+    ),
+    parameters=_BASH_SCHEMA.parameters,
+)
+
 
 _BASH_EXIT_CODE_RE = re.compile(r"^exit_code:\s*(-?\d+)\b", re.MULTILINE)
 
@@ -62,7 +72,11 @@ class BashTool:
 
     @property
     def schema(self) -> ToolSchema:
-        """返回 bash 工具的 Schema 定义。"""
+        """返回 bash 工具的 Schema 定义；底层为有状态会话时显式提示持久化语义。"""
+        if self.environment_manager is not None and self.environment_manager.is_stateful(
+            self.environment_name
+        ):
+            return _STATEFUL_BASH_SCHEMA
         return self._schema
 
     def _resolve_manager(self) -> EnvironmentManager:

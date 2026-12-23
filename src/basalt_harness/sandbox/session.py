@@ -595,6 +595,8 @@ class ShellSessionManager:
 class SessionLocalEnvironment:
     """将 ShellSessionManager 适配为统一 ExecutionEnvironment 协议的有状态本机环境。"""
 
+    is_stateful: bool = True
+
     def __init__(
         self,
         *,

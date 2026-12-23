@@ -178,6 +178,14 @@ def summarize_tool_call(call: ToolCall, *, max_len: int = 72) -> str:
             line_spec = f":1-{end}"
         detail = f"{path}{line_spec}"
         label = "Read"
+    elif name == "list_dir":
+        detail = str(args.get("path") or ".")
+        label = "ListDir"
+    elif name == "search_files":
+        pattern = str(args.get("pattern") or "")
+        path = str(args.get("path") or "")
+        detail = f"{pattern} in {path}" if (path and path != ".") else pattern
+        label = "Search"
     elif name == "write_file":
         detail = str(args.get("path") or "")
         label = "Write"

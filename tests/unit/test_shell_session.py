@@ -10,6 +10,7 @@ from basalt_harness import (
     EnvironmentConfig,
     EnvironmentManager,
     ExecutionRequest,
+    LocalEnvironment,
     ModelResponse,
     SandboxEnvironmentError,
     SessionLocalEnvironment,
@@ -280,3 +281,23 @@ def test_cli_env_flag_selects_session_or_local(
     )
     assert cli.main(["--cwd", str(workspace), "--env", "local", "--quiet", "hi"]) == 0
     assert capsys.readouterr().out == "local ok\n"
+
+
+def test_bash_tool_schema_exposes_persistent_session_semantics(tmp_path: Path) -> None:
+    """当 EnvironmentManager 指向有状态会话时，BashTool.schema 应显式告知模型 cwd/env 会持久化。"""
+    mgr = EnvironmentManager(base_config=EnvironmentConfig(workspace=tmp_path))
+    mgr.register_factory("session", SessionLocalEnvironment, default=True)
+    mgr.register_factory("local", LocalEnvironment, default=False)
+
+    assert mgr.is_stateful() is True
+    assert mgr.is_stateful("session") is True
+    assert mgr.is_stateful("local") is False
+    # 探测不应提前启动任何环境
+    assert mgr.active_names == ()
+
+    session_bash = BashTool(cwd=tmp_path, environment_manager=mgr)
+    local_bash = BashTool(cwd=tmp_path, environment_manager=mgr, environment_name="local")
+
+    assert "persistent bash session" in session_bash.schema.description
+    assert "persist across calls" in session_bash.schema.description
+    assert "persistent bash session" not in local_bash.schema.description

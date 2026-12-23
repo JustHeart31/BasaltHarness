@@ -378,13 +378,77 @@ def test_cli_registers_subagent_by_default_and_supports_no_subagent_flag(
 
 
 def test_subagent_prompts_and_schema_encourage_scoped_delegation_and_reuse() -> None:
-    """research 提示词与 run_subagent schema 应约束职责边界并鼓励复用调研结果。"""
+    """research 提示词与 run_subagent schema 应约束职责边界、引导目录探测并鼓励复用调研结果。"""
     profiles = create_default_subagent_profiles()
     research_prompt = profiles["research"].system_prompt
     assert "do not load unrelated skills or memories" in research_prompt
+    assert "list_dir or search_files" in research_prompt
+    assert profiles["research"].allowed_tools is not None
+    assert {"read_file", "list_dir", "search_files"}.issubset(profiles["research"].allowed_tools)
+    assert "write_file" not in profiles["research"].allowed_tools
+    assert "bash" not in profiles["research"].allowed_tools
 
     runner = SubagentRunner(model=_StubModel([]), profiles=profiles)
     schema = RunSubagentTool(runner=runner).schema
     assert "reuse its factual report" in schema.description
     context_prop = schema.parameters["properties"]["context"]["description"]
     assert "already-known findings" in context_prop
+
+
+def test_subagent_max_steps_empty_content_triggers_wrapup_and_fallback(tmp_path: Path) -> None:
+    """触达 max_steps 且最后一步正文为空时，应执行无工具收尾摘要；模型异常时回退最近助手文本。"""
+    # 1. 最后一步无正文 -> 触发第 3 次 tools=() 收尾总结调用，并累加 usage
+    wrapup_model = _StubModel(
+        [
+            ModelResponse(
+                content=None,
+                tool_calls=(ToolCall(id="c1", name="list_dir", arguments={}),),
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+            ),
+            ModelResponse(
+                content="Synthesized findings from step 1.",
+                usage=TokenUsage(prompt_tokens=150, completion_tokens=40, total_tokens=190),
+            ),
+        ]
+    )
+    runner = SubagentRunner(
+        model=wrapup_model,
+        workspace=tmp_path,
+        transcript_dir=tmp_path / ".transcripts",
+    )
+    res = runner.run("inspect workspace", profile="research", max_steps=1)
+    assert res.stop_reason == "max_steps"
+    assert res.content == "Synthesized findings from step 1."
+    assert wrapup_model.tool_names[-1] == []
+    assert res.usage == TokenUsage(prompt_tokens=250, completion_tokens=60, total_tokens=310)
+    assert res.transcript_path is not None
+    archived = json.loads(res.transcript_path.read_text(encoding="utf-8"))
+    assert archived["content"] == "Synthesized findings from step 1."
+
+    # 2. 收尾调用抛 ModelError 时，回退提取历史中最近一条非空 assistant 文本
+    class _FailOnWrapupModel:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        def generate(
+            self,
+            messages: Sequence[Message],
+            tools: Sequence[ToolSchema] = (),
+        ) -> ModelResponse:
+            self._idx += 1
+            if self._idx == 1:
+                return ModelResponse(
+                    content="Earlier partial clue in core.py",
+                    tool_calls=(ToolCall(id="c1", name="list_dir", arguments={}),),
+                )
+            if self._idx == 2:
+                return ModelResponse(
+                    content=None,
+                    tool_calls=(ToolCall(id="c2", name="list_dir", arguments={}),),
+                )
+            raise ModelError("wrapup timeout")
+
+    fallback_runner = SubagentRunner(model=_FailOnWrapupModel(), workspace=tmp_path)
+    fallback_res = fallback_runner.run("inspect", profile="research", max_steps=2)
+    assert fallback_res.stop_reason == "max_steps"
+    assert fallback_res.content == "Earlier partial clue in core.py"

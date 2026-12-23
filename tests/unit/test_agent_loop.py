@@ -310,6 +310,8 @@ def test_default_tool_handler_file_workflow_in_agent_loop(tmp_path: Path) -> Non
     assert [t.name for t in model.calls[0][1]] == [
         "bash",
         "read_file",
+        "list_dir",
+        "search_files",
         "write_file",
         "edit_file",
         "todo_write",

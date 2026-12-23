@@ -1,6 +1,7 @@
 """同步 Subagent 委派机制：独立上下文与待办、继承安全 Hook、过程留痕与结果回传。"""
 
 import json
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -24,17 +25,31 @@ from basalt_harness.sandbox.manager import EnvironmentManager
 from basalt_harness.skills import LoadSkillTool, SkillLoader
 from basalt_harness.todo import TodoStopHook, TodoStore, TodoWriteTool
 from basalt_harness.tools.bash import BashTool
-from basalt_harness.tools.files import EditFileTool, ReadFileTool, WriteFileTool
+from basalt_harness.tools.files import (
+    EditFileTool,
+    ListDirTool,
+    ReadFileTool,
+    SearchFilesTool,
+    WriteFileTool,
+)
 from basalt_harness.tools.handler import ToolHandler
 from basalt_harness.types import Message, StopReason, TokenUsage, ToolSchema
 
 _RESEARCH_SYSTEM_PROMPT = (
     "You are a focused read-only research subagent inside BasaltHarness. "
     "Investigate the delegated task thoroughly using your read-only tools. "
+    "Use list_dir or search_files to discover file paths before calling read_file; "
+    "never guess non-existent filenames. "
     "Stay strictly scoped to the delegated task and do not load unrelated skills or memories "
     "unless explicitly asked. "
     "Do not attempt to modify files or execute destructive actions. "
     "Return a concise, strictly factual conclusion citing exact file paths and evidence."
+)
+
+_MAX_STEPS_WRAPUP_PROMPT = (
+    "You have reached the maximum step limit and can no longer call tools. "
+    "Provide a concise, strictly factual summary of everything you discovered so far, "
+    "citing exact file paths and noting what remains unfinished."
 )
 
 _WORKER_SYSTEM_PROMPT = (
@@ -47,6 +62,8 @@ _WORKER_SYSTEM_PROMPT = (
 _RESEARCH_ALLOWED_TOOLS: frozenset[str] = frozenset(
     {
         "read_file",
+        "list_dir",
+        "search_files",
         "memory_search",
         "memory_read",
         "memory_read_extension",
@@ -58,6 +75,8 @@ _WORKER_ALLOWED_TOOLS: frozenset[str] = frozenset(
     {
         "bash",
         "read_file",
+        "list_dir",
+        "search_files",
         "write_file",
         "edit_file",
         "todo_write",
@@ -87,6 +106,17 @@ def _make_subagent_id(profile_name: str) -> str:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     suffix = uuid.uuid4().hex[:8]
     return f"subagent_{safe_name}_{stamp}_{suffix}"
+
+
+def _last_non_empty_assistant_text(messages: Sequence[Message]) -> str:
+    """从消息序列倒序提取最近一条非空 assistant 文本，作为 max_steps 兜底摘要。"""
+    for msg in reversed(messages):
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+    return ""
 
 
 def _usage_to_dict(usage: TokenUsage | None) -> dict[str, int] | None:
@@ -190,11 +220,14 @@ class SubagentRunner:
         event_handler: EventHandler | None = None,
         environment_manager: EnvironmentManager | None = None,
         environment_name: str | None = None,
+        max_tool_output_chars: int | None = None,
     ) -> None:
         if max_depth < 1:
             raise ValueError("max_depth must be at least 1")
         if current_depth < 0:
             raise ValueError("current_depth must be non-negative")
+        if max_tool_output_chars is not None and max_tool_output_chars <= 0:
+            raise ValueError("max_tool_output_chars must be positive or None")
 
         chosen_profiles = (
             dict(profiles) if profiles is not None else create_default_subagent_profiles()
@@ -224,6 +257,7 @@ class SubagentRunner:
         self._event_handler = event_handler
         self._environment_manager = environment_manager
         self._environment_name = environment_name
+        self._max_tool_output_chars = max_tool_output_chars
 
     @property
     def profiles(self) -> dict[str, SubagentProfile]:
@@ -251,13 +285,19 @@ class SubagentRunner:
         sub_todo_store: TodoStore | None,
     ) -> list[Tool]:
         """按档位白名单构造隔离工具集，并强制剥离嵌套 `run_subagent`。"""
+        output_limit = (
+            self._max_tool_output_chars if self._max_tool_output_chars is not None else 12_000
+        )
         candidates: list[Tool] = [
             BashTool(
                 cwd=self._workspace,
+                max_output_chars=output_limit,
                 environment_manager=self._environment_manager,
                 environment_name=self._environment_name,
             ),
-            ReadFileTool(workspace=self._workspace),
+            ReadFileTool(workspace=self._workspace, max_output_chars=output_limit),
+            ListDirTool(workspace=self._workspace, max_output_chars=output_limit),
+            SearchFilesTool(workspace=self._workspace, max_output_chars=output_limit),
             WriteFileTool(workspace=self._workspace),
             EditFileTool(workspace=self._workspace),
         ]
@@ -382,8 +422,9 @@ class SubagentRunner:
         # 延迟导入避免与 tools/__init__.py -> tools.handler <- agent.py 形成循环依赖
         from basalt_harness.agent import BasaltAgent
 
+        active_model = selected.model if selected.model is not None else self._model
         sub_agent = BasaltAgent(
-            model=selected.model if selected.model is not None else self._model,
+            model=active_model,
             tool_handler=sub_handler,
             skill_loader=self._skill_loader,
             memory_manager=self._memory_manager,
@@ -395,6 +436,26 @@ class SubagentRunner:
 
         prompt = _build_subagent_prompt(cleaned_task, context)
         agent_result = sub_agent.run(prompt)
+        final_content = agent_result.content
+        final_usage = agent_result.usage
+        final_elapsed = agent_result.elapsed_seconds
+        final_messages: list[Message] = [dict(m) for m in agent_result.messages]
+
+        # 触发 max_steps 且最后一步仅发起工具调用导致正文为空时，补一次无工具收尾总结
+        if agent_result.stop_reason == "max_steps" and not final_content.strip():
+            wrapup_content, wrapup_usage, wrapup_elapsed = self._synthesize_max_steps_summary(
+                model=active_model,
+                messages=sub_agent.context_manager.build_messages(),
+                raw_messages=final_messages,
+            )
+            final_elapsed += wrapup_elapsed
+            if wrapup_usage is not None:
+                final_usage = wrapup_usage if final_usage is None else final_usage.add(wrapup_usage)
+            if wrapup_content:
+                final_content = wrapup_content
+                final_messages.append({"role": "user", "content": _MAX_STEPS_WRAPUP_PROMPT})
+                final_messages.append({"role": "assistant", "content": wrapup_content})
+
         subagent_id = _make_subagent_id(selected.name)
         transcript_path = self._write_transcript(
             subagent_id=subagent_id,
@@ -404,25 +465,54 @@ class SubagentRunner:
             stop_reason=agent_result.stop_reason,
             steps=agent_result.steps,
             tool_call_count=agent_result.tool_call_count,
-            elapsed_seconds=agent_result.elapsed_seconds,
-            usage=agent_result.usage,
-            content=agent_result.content,
-            messages=agent_result.messages,
+            elapsed_seconds=final_elapsed,
+            usage=final_usage,
+            content=final_content,
+            messages=final_messages,
         )
 
         return SubagentResult(
             subagent_id=subagent_id,
             profile=selected.name,
             task=cleaned_task,
-            content=agent_result.content,
+            content=final_content,
             stop_reason=agent_result.stop_reason,
             steps=agent_result.steps,
             tool_call_count=agent_result.tool_call_count,
-            elapsed_seconds=agent_result.elapsed_seconds,
-            usage=agent_result.usage,
+            elapsed_seconds=final_elapsed,
+            usage=final_usage,
             transcript_path=transcript_path,
-            messages=tuple(dict(m) for m in agent_result.messages),
+            messages=tuple(final_messages),
         )
+
+    @staticmethod
+    def _synthesize_max_steps_summary(
+        *,
+        model: Model,
+        messages: Sequence[Message],
+        raw_messages: Sequence[Message],
+    ) -> tuple[str, TokenUsage | None, float]:
+        """当子 Agent 触达 max_steps 且无正文输出时，尝试无工具收尾摘要，失败则回退最近助手文本。"""
+        wrapup_messages = [
+            *(dict(m) for m in messages),
+            {"role": "user", "content": _MAX_STEPS_WRAPUP_PROMPT},
+        ]
+        started = time.perf_counter()
+        try:
+            response = model.generate(wrapup_messages, tools=())
+        except ModelError:
+            elapsed = time.perf_counter() - started
+            return _last_non_empty_assistant_text(raw_messages), None, elapsed
+
+        elapsed = (
+            response.elapsed_seconds
+            if response.elapsed_seconds is not None
+            else (time.perf_counter() - started)
+        )
+        summary = (response.content or "").strip()
+        if summary:
+            return summary, response.usage, elapsed
+        return _last_non_empty_assistant_text(raw_messages), response.usage, elapsed
 
 
 def _build_run_subagent_schema(runner: SubagentRunner) -> ToolSchema:

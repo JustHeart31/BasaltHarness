@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from basalt_harness import EditFileTool, ReadFileTool, WriteFileTool
+from basalt_harness import (
+    EditFileTool,
+    ListDirTool,
+    ReadFileTool,
+    SearchFilesTool,
+    WriteFileTool,
+)
 
 
 def test_read_file_reads_lines_range_and_respects_limits(tmp_path: Path) -> None:
@@ -148,3 +154,56 @@ def test_file_tools_enforce_workspace_boundary(tmp_path: Path) -> None:
         assert "escapes workspace" in abs_escape
 
     assert outside.read_text(encoding="utf-8") == "secret"
+
+
+def test_list_dir_and_search_files_cover_discovery_filters_and_boundary(tmp_path: Path) -> None:
+    """list_dir 与 search_files 应支持递归跳过缓存目录、过滤检索及工作区边界保护。"""
+    workspace = tmp_path / "ws"
+    (workspace / "pkg").mkdir(parents=True)
+    (workspace / "tests").mkdir()
+    (workspace / ".git").mkdir()
+    (workspace / ".git" / "config").write_text("SECRET_MARKER\n", encoding="utf-8")
+    (workspace / "pkg" / "core.py").write_text(
+        "def compute_total():\n    return 42  # NEEDLE_OK\n", encoding="utf-8"
+    )
+    (workspace / "pkg" / "bin.dat").write_bytes(b"\x00NEEDLE_OK\xff")
+    (workspace / "tests" / "test_core.py").write_text(
+        "def test_ok():\n    assert compute_total() == 42\n", encoding="utf-8"
+    )
+    (workspace / "README.md").write_text("OrderFlow needle_ok doc\n", encoding="utf-8")
+
+    lister = ListDirTool(workspace=workspace)
+    top = lister.execute({})
+    assert "pkg/" in top
+    assert "tests/" in top
+    assert "README.md" in top
+
+    rec = lister.execute({"recursive": True})
+    assert "pkg/core.py" in rec
+    assert "tests/test_core.py" in rec
+    assert ".git/config" not in rec
+
+    capped = lister.execute({"recursive": True, "max_entries": 2})
+    assert "more entries" in capped
+    assert "escapes workspace" in lister.execute({"path": ".."})
+    assert "is not a directory" in lister.execute({"path": "README.md"})
+
+    searcher = SearchFilesTool(workspace=workspace)
+    lit = searcher.execute({"pattern": "NEEDLE_OK"})
+    assert "pkg/core.py:2:" in lit
+    assert "bin.dat" not in lit
+    assert "README.md" not in lit
+
+    ci = searcher.execute({"pattern": "needle_ok", "case_sensitive": False, "glob": "*.md"})
+    assert "README.md:1:" in ci
+    assert "pkg/core.py" not in ci
+
+    rx = searcher.execute({"pattern": r"def\s+\w+\(\):", "is_regex": True, "glob": "*.py"})
+    assert "pkg/core.py:1:" in rx
+    assert "tests/test_core.py:1:" in rx
+
+    assert "invalid regular expression" in searcher.execute(
+        {"pattern": "[unclosed", "is_regex": True}
+    )
+    assert "No matches" in searcher.execute({"pattern": "SECRET_MARKER"})
+    assert "escapes workspace" in searcher.execute({"pattern": "x", "path": ".."})
