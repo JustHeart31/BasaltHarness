@@ -11,6 +11,11 @@ from basalt_harness.sandbox.base import (
 )
 from basalt_harness.sandbox.local import LocalEnvironment, build_sanitized_env
 from basalt_harness.sandbox.manager import EnvironmentManager
+from basalt_harness.sandbox.session import (
+    SessionLocalEnvironment,
+    ShellSession,
+    ShellSessionManager,
+)
 
 __all__ = [
     "EnvironmentConfig",
@@ -21,6 +26,9 @@ __all__ = [
     "ExecutionResult",
     "LocalEnvironment",
     "SandboxEnvironmentError",
+    "SessionLocalEnvironment",
+    "ShellSession",
+    "ShellSessionManager",
     "build_sanitized_env",
     "merge_environment_config",
 ]

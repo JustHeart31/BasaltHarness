@@ -45,7 +45,7 @@ BasaltHarness 是一个智能体运行框架（Agent Harness）。模型可以�
 | [memory/](../src/basalt_harness/memory/) | 提供双阈值压缩、文件化上下文、轨迹指标，以及三层渐进式长期记忆（L1 `_index.json` 元数据、L2 Markdown 正文、L3 独立扩展目录、`MemoryManager` 与记忆工具集）。 |
 | [events.py](../src/basalt_harness/events.py)、[display.py](../src/basalt_harness/display.py) | 主循环发出结构化事件，`TerminalDisplay` 订阅并展示运行进度。其他界面可实现 `EventHandler`。 |
 | [subagent.py](../src/basalt_harness/subagent.py) | 提供同步 Subagent 委派（`SubagentProfile`、`SubagentRunner`、`RunSubagentTool`），隔离上下文与待办、继承安全 Hook 并归档 `.transcripts/subagent_*.json`。 |
-| [sandbox/](../src/basalt_harness/sandbox/) | 提供统一执行环境协议（`ExecutionEnvironment`）、多环境管理器（`EnvironmentManager`）与本机安全基线后端（`LocalEnvironment`，含环境变量去敏、进程组超时强杀与 `cwd` 越界校验）。 |
+| [sandbox/](../src/basalt_harness/sandbox/) | 提供统一执行环境协议（`ExecutionEnvironment`）、多环境管理器（`EnvironmentManager`）、无状态本机后端（`LocalEnvironment`）与有状态终端后端（`ShellSession`、`ShellSessionManager`、`SessionLocalEnvironment`）。 |
 
 ## 上下文与压缩
 
@@ -64,4 +64,4 @@ BasaltHarness 是一个智能体运行框架（Agent Harness）。模型可以�
 
 ## 后续演进
 
-后续可在现有运行框架上基于 `ExecutionEnvironment` 继续接入 `worktree`、`docker`、`ssh` 等隔离后端，并扩展会话恢复、向量化/混合记忆检索、自动记忆沉淀与并发 Subagent 调度。当前 `BashTool` 已接入 `EnvironmentManager` 与 `LocalEnvironment`（进程组超时清理、环境变量去敏与 `cwd` 边界校验），尚无容器或 OS 级强沙箱。
+后续可在现有运行框架上继续实现 Workspace 文件快照/回滚与 `worktree` 隔离副本，并按需接入 `docker`、`ssh` 等后端及扩展会话恢复、向量化记忆检索与并发 Subagent 调度。当前 CLI 主 Agent 默认使用 `SessionLocalEnvironment`（有状态终端，可切 `--env local`），Subagent 默认使用无状态 `LocalEnvironment`。

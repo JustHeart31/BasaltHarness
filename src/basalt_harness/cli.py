@@ -19,7 +19,12 @@ from basalt_harness.hooks import (
 from basalt_harness.memory.manager import MemoryManager, resolve_memory_slash_command
 from basalt_harness.memory.store import MarkdownMemoryStore
 from basalt_harness.models.openai_compat import ModelError, OpenAICompatModel
-from basalt_harness.sandbox import EnvironmentConfig, EnvironmentManager, LocalEnvironment
+from basalt_harness.sandbox import (
+    EnvironmentConfig,
+    EnvironmentManager,
+    LocalEnvironment,
+    SessionLocalEnvironment,
+)
 from basalt_harness.skills import SkillLoader, resolve_skill_slash_command
 from basalt_harness.subagent import SubagentRunner
 from basalt_harness.todo import TodoStopHook, TodoStore
@@ -96,6 +101,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="禁用同步 Subagent 委派工具（run_subagent）。",
     )
     parser.add_argument(
+        "--env",
+        choices=("session", "local"),
+        default="session",
+        help="主 Agent 的 Shell 执行模式：session 为有状态持久终端（默认），local 为无状态子进程。",
+    )
+    parser.add_argument(
         "--color",
         choices=("auto", "always", "never"),
         default="auto",
@@ -165,7 +176,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         stop=[TodoStopHook(todo_store)],
     )
     environment_manager = EnvironmentManager(base_config=EnvironmentConfig(workspace=workspace))
-    environment_manager.register_factory("local", LocalEnvironment, default=True)
+    environment_manager.register_factory(
+        "session",
+        SessionLocalEnvironment,
+        default=(args.env == "session"),
+    )
+    environment_manager.register_factory(
+        "local",
+        LocalEnvironment,
+        default=(args.env == "local"),
+    )
     with environment_manager:
         subagent_runner: SubagentRunner | None = None
         if not args.no_subagent:
@@ -178,6 +198,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 memory_manager=memory_manager,
                 transcript_dir=workspace / ".transcripts",
                 environment_manager=environment_manager,
+                # 子 Agent 固定走无状态 local，避免 cd/export 污染主 Agent 的有状态终端
+                environment_name="local",
             )
         tool_handler = create_default_tool_handler(
             workspace=args.cwd,
