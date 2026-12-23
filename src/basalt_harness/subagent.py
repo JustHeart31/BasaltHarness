@@ -20,6 +20,7 @@ from basalt_harness.memory.tools import (
 )
 from basalt_harness.models.openai_compat import ModelError
 from basalt_harness.protocols import Model, Tool
+from basalt_harness.sandbox.manager import EnvironmentManager
 from basalt_harness.skills import LoadSkillTool, SkillLoader
 from basalt_harness.todo import TodoStopHook, TodoStore, TodoWriteTool
 from basalt_harness.tools.bash import BashTool
@@ -187,6 +188,8 @@ class SubagentRunner:
         max_depth: int = 1,
         current_depth: int = 0,
         event_handler: EventHandler | None = None,
+        environment_manager: EnvironmentManager | None = None,
+        environment_name: str | None = None,
     ) -> None:
         if max_depth < 1:
             raise ValueError("max_depth must be at least 1")
@@ -219,6 +222,8 @@ class SubagentRunner:
         self._max_depth = max_depth
         self._current_depth = current_depth
         self._event_handler = event_handler
+        self._environment_manager = environment_manager
+        self._environment_name = environment_name
 
     @property
     def profiles(self) -> dict[str, SubagentProfile]:
@@ -247,7 +252,11 @@ class SubagentRunner:
     ) -> list[Tool]:
         """按档位白名单构造隔离工具集，并强制剥离嵌套 `run_subagent`。"""
         candidates: list[Tool] = [
-            BashTool(cwd=self._workspace),
+            BashTool(
+                cwd=self._workspace,
+                environment_manager=self._environment_manager,
+                environment_name=self._environment_name,
+            ),
             ReadFileTool(workspace=self._workspace),
             WriteFileTool(workspace=self._workspace),
             EditFileTool(workspace=self._workspace),

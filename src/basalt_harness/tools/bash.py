@@ -1,13 +1,17 @@
-"""最简 Bash 命令执行工具，内置超时强杀与输出截断保护。"""
+"""Bash 命令执行工具，通过统一 EnvironmentManager 与 LocalEnvironment 执行。"""
 
-import os
 import re
-import signal
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from basalt_harness.sandbox.base import (
+    EnvironmentConfig,
+    ExecutionRequest,
+    SandboxEnvironmentError,
+)
+from basalt_harness.sandbox.local import LocalEnvironment
+from basalt_harness.sandbox.manager import EnvironmentManager
 from basalt_harness.types import ToolSchema
 
 _BASH_SCHEMA = ToolSchema(
@@ -38,35 +42,16 @@ def is_bash_nonzero_exit(output: str) -> bool:
     return int(match.group(1)) != 0
 
 
-def _truncate(text: str, max_chars: int) -> str:
-    """超过字符上限时保留首尾片段，避免长输出撑爆上下文。"""
-    if len(text) <= max_chars:
-        return text
-    omitted = len(text) - max_chars
-    head = max_chars // 2
-    tail = max_chars - head
-    return f"{text[:head]}\n... [truncated {omitted} chars] ...\n{text[-tail:]}"
-
-
-def _format_output(exit_code: int, stdout: str, stderr: str, max_output_chars: int) -> str:
-    """将退出码与标准输出/错误整理为统一文本观察结果。"""
-    parts = [f"exit_code: {exit_code}"]
-    if stdout:
-        parts.append(f"stdout:\n{_truncate(stdout.rstrip(), max_output_chars)}")
-    if stderr:
-        parts.append(f"stderr:\n{_truncate(stderr.rstrip(), max_output_chars)}")
-    if not stdout and not stderr:
-        parts.append("(no output)")
-    return "\n".join(parts)
-
-
 @dataclass(slots=True)
 class BashTool:
-    """在独立子进程中执行单条 bash 命令，并提供超时清理保护。"""
+    """将单条 bash 命令委托给 EnvironmentManager（默认内置 LocalEnvironment）执行。"""
 
     cwd: Path | None = None
     timeout_seconds: float = 30.0
     max_output_chars: int = 12_000
+    environment_manager: EnvironmentManager | None = None
+    environment_name: str | None = None
+    _owned_manager: EnvironmentManager | None = field(default=None, init=False, repr=False)
     _schema: ToolSchema = field(default=_BASH_SCHEMA, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -80,39 +65,37 @@ class BashTool:
         """返回 bash 工具的 Schema 定义。"""
         return self._schema
 
+    def _resolve_manager(self) -> EnvironmentManager:
+        """返回外部注入的环境管理器，或在未注入时惰性创建内置 LocalEnvironment 管理器。"""
+        if self.environment_manager is not None:
+            return self.environment_manager
+        if self._owned_manager is None:
+            manager = EnvironmentManager(
+                base_config=EnvironmentConfig(
+                    workspace=self.cwd,
+                    default_timeout=self.timeout_seconds,
+                )
+            )
+            manager.register_factory("local", LocalEnvironment, default=True)
+            self._owned_manager = manager
+        return self._owned_manager
+
     def execute(self, arguments: dict[str, Any]) -> str:
-        """执行 `bash -c <command>` 并返回格式化后的退出码与输出。"""
+        """通过 EnvironmentManager 执行单条命令并返回格式化后的退出码与输出。"""
         command = arguments.get("command")
         if not isinstance(command, str) or not command.strip():
             return "Error: 'command' must be a non-empty string."
 
-        # 使用独立会话启动子进程，超时时可连同其派生子进程组一并清理
-        proc = subprocess.Popen(
-            ["bash", "-c", command],
-            cwd=str(self.cwd) if self.cwd is not None else None,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=True,
-        )
+        manager = self._resolve_manager()
+        request = ExecutionRequest(command=command, timeout=self.timeout_seconds)
         try:
-            stdout, stderr = proc.communicate(timeout=self.timeout_seconds)
-            return _format_output(proc.returncode, stdout, stderr, self.max_output_chars)
-        except subprocess.TimeoutExpired:
-            self._terminate_process_group(proc)
-            stdout, stderr = proc.communicate()
-            details = _format_output(-1, stdout, stderr, self.max_output_chars)
-            return f"Error: command timed out after {self.timeout_seconds}s.\n{details}"
+            result = manager.execute(request, env_name=self.environment_name)
+        except SandboxEnvironmentError as exc:
+            return f"Error: {exc}"
 
-    @staticmethod
-    def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
-        """向整个子进程组发送 SIGKILL，防止后台子进程残留。"""
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            proc.kill()
+        if result.timed_out:
+            details = result.format_output(max_output_chars=self.max_output_chars)
+            # 去掉 format_output 自带的首行通用超时文案，保留带具体秒数的提示兼容既有契约
+            body = details.split("\n", 1)[1] if "\n" in details else details
+            return f"Error: command timed out after {self.timeout_seconds}s.\n{body}"
+        return result.format_output(max_output_chars=self.max_output_chars)

@@ -102,7 +102,9 @@ from basalt_harness.sandbox import (
     ExecutionEnvironment,
     ExecutionRequest,
     ExecutionResult,
+    LocalEnvironment,
     SandboxEnvironmentError,
+    build_sanitized_env,
     merge_environment_config,
 )
 from basalt_harness.skills import (
@@ -172,6 +174,7 @@ __all__ = [
     "HookRegistry",
     "KeywordMemoryRetriever",
     "LoadSkillTool",
+    "LocalEnvironment",
     "MarkdownMemoryStore",
     "MemoryDeleteTool",
     "MemoryKind",
@@ -246,6 +249,7 @@ __all__ = [
     "WriteFileTool",
     "__version__",
     "apply_tool_result_budget",
+    "build_sanitized_env",
     "compact_history",
     "compute_prefix_reuse_tokens",
     "compute_turn_flops",

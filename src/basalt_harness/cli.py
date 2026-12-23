@@ -19,6 +19,7 @@ from basalt_harness.hooks import (
 from basalt_harness.memory.manager import MemoryManager, resolve_memory_slash_command
 from basalt_harness.memory.store import MarkdownMemoryStore
 from basalt_harness.models.openai_compat import ModelError, OpenAICompatModel
+from basalt_harness.sandbox import EnvironmentConfig, EnvironmentManager, LocalEnvironment
 from basalt_harness.skills import SkillLoader, resolve_skill_slash_command
 from basalt_harness.subagent import SubagentRunner
 from basalt_harness.todo import TodoStopHook, TodoStore
@@ -163,173 +164,182 @@ def main(argv: Sequence[str] | None = None) -> int:
         post_tool=[OutputFormatPostToolHook()],
         stop=[TodoStopHook(todo_store)],
     )
-    subagent_runner: SubagentRunner | None = None
-    if not args.no_subagent:
-        subagent_runner = SubagentRunner(
-            model=model,
-            workspace=workspace,
-            pre_tool_hooks=hooks.pre_tool_hooks,
-            post_tool_hooks=hooks.post_tool_hooks,
+    environment_manager = EnvironmentManager(base_config=EnvironmentConfig(workspace=workspace))
+    environment_manager.register_factory("local", LocalEnvironment, default=True)
+    with environment_manager:
+        subagent_runner: SubagentRunner | None = None
+        if not args.no_subagent:
+            subagent_runner = SubagentRunner(
+                model=model,
+                workspace=workspace,
+                pre_tool_hooks=hooks.pre_tool_hooks,
+                post_tool_hooks=hooks.post_tool_hooks,
+                skill_loader=active_skill_loader,
+                memory_manager=memory_manager,
+                transcript_dir=workspace / ".transcripts",
+                environment_manager=environment_manager,
+            )
+        tool_handler = create_default_tool_handler(
+            workspace=args.cwd,
+            hooks=hooks,
+            todo_store=todo_store,
             skill_loader=active_skill_loader,
             memory_manager=memory_manager,
-            transcript_dir=workspace / ".transcripts",
+            subagent_runner=subagent_runner,
+            environment_manager=environment_manager,
         )
-    tool_handler = create_default_tool_handler(
-        workspace=args.cwd,
-        hooks=hooks,
-        todo_store=todo_store,
-        skill_loader=active_skill_loader,
-        memory_manager=memory_manager,
-        subagent_runner=subagent_runner,
-    )
-    compactor = ContextCompactor(CompactionConfig(transcript_dir=workspace / ".transcripts"))
-    agent = BasaltAgent(
-        model=model,
-        system_prompt=(
-            DEFAULT_SYSTEM_PROMPT
-            + "\nBash and file tools share the workspace root. Use relative paths from there."
-        ),
-        tool_handler=tool_handler,
-        skill_loader=active_skill_loader,
-        memory_manager=memory_manager,
-        event_handler=display,
-        compactor=compactor,
-        max_steps=args.max_steps,
-    )
+        compactor = ContextCompactor(CompactionConfig(transcript_dir=workspace / ".transcripts"))
+        agent = BasaltAgent(
+            model=model,
+            system_prompt=(
+                DEFAULT_SYSTEM_PROMPT
+                + "\nBash and file tools share the workspace root. Use relative paths from there."
+            ),
+            tool_handler=tool_handler,
+            skill_loader=active_skill_loader,
+            memory_manager=memory_manager,
+            event_handler=display,
+            compactor=compactor,
+            max_steps=args.max_steps,
+        )
 
-    if args.prompt:
-        memory_resolution = resolve_memory_slash_command(args.prompt, memory_manager)
-        if memory_resolution.action == "local_reply":
-            if memory_resolution.is_error:
-                display.render_error(memory_resolution.text)
-            else:
-                display.render_info(memory_resolution.text)
-            return 1 if memory_resolution.is_error else 0
+        if args.prompt:
+            memory_resolution = resolve_memory_slash_command(args.prompt, memory_manager)
+            if memory_resolution.action == "local_reply":
+                if memory_resolution.is_error:
+                    display.render_error(memory_resolution.text)
+                else:
+                    display.render_info(memory_resolution.text)
+                return 1 if memory_resolution.is_error else 0
 
-        resolution = resolve_skill_slash_command(args.prompt, active_skill_loader)
-        if resolution.action == "local_reply":
-            if resolution.is_error:
-                display.render_error(resolution.text)
-            else:
-                display.render_info(resolution.text)
-            return 1 if resolution.is_error else 0
-        if resolution.action == "run_prompt" and resolution.skill_id is not None:
-            display.render_skill_badge(resolution.skill_id)
-        try:
-            result = agent.run(resolution.text)
-        except ModelError as exc:
-            display.render_error(str(exc))
-            return 1
-        except KeyboardInterrupt:
-            display.render_warning("Interrupted.")
-            return 1
-        finally:
-            display.stop_spinner()
-        return 0 if result.stop_reason == "completed" else 1
+            resolution = resolve_skill_slash_command(args.prompt, active_skill_loader)
+            if resolution.action == "local_reply":
+                if resolution.is_error:
+                    display.render_error(resolution.text)
+                else:
+                    display.render_info(resolution.text)
+                return 1 if resolution.is_error else 0
+            if resolution.action == "run_prompt" and resolution.skill_id is not None:
+                display.render_skill_badge(resolution.skill_id)
+            try:
+                result = agent.run(resolution.text)
+            except ModelError as exc:
+                display.render_error(str(exc))
+                return 1
+            except KeyboardInterrupt:
+                display.render_warning("Interrupted.")
+                return 1
+            finally:
+                display.stop_spinner()
+            return 0 if result.stop_reason == "completed" else 1
 
-    with contextlib.suppress(ImportError):
-        importlib.import_module("readline")
+        with contextlib.suppress(ImportError):
+            importlib.import_module("readline")
 
-    skill_count = len(active_skill_loader.list_skills()) if active_skill_loader is not None else 0
-    memory_count = len(memory_manager.list_metas()) if memory_manager is not None else 0
-    display.render_banner(
-        model_name=model.model,
-        workspace=workspace,
-        skill_count=skill_count,
-        tool_count=len(tool_handler.names),
-        memory_count=memory_count,
-    )
+        skill_count = (
+            len(active_skill_loader.list_skills()) if active_skill_loader is not None else 0
+        )
+        memory_count = len(memory_manager.list_metas()) if memory_manager is not None else 0
+        display.render_banner(
+            model_name=model.model,
+            workspace=workspace,
+            skill_count=skill_count,
+            tool_count=len(tool_handler.names),
+            memory_count=memory_count,
+        )
 
-    turns = 0
-    total_steps = 0
-    total_tool_calls = 0
-    total_elapsed = 0.0
-    total_thinking = 0.0
-    total_usage: TokenUsage | None = None
+        turns = 0
+        total_steps = 0
+        total_tool_calls = 0
+        total_elapsed = 0.0
+        total_thinking = 0.0
+        total_usage: TokenUsage | None = None
 
-    while True:
-        try:
-            user_input = input(display.format_prompt()).strip()
-        except (EOFError, KeyboardInterrupt):
-            display.render_info("")
-            break
-        if not user_input:
-            continue
+        while True:
+            try:
+                user_input = input(display.format_prompt()).strip()
+            except (EOFError, KeyboardInterrupt):
+                display.render_info("")
+                break
+            if not user_input:
+                continue
 
-        lowered = user_input.lower()
-        if lowered in {"exit", "quit"}:
-            break
-        if lowered == "/help":
-            display.render_help()
-            continue
-        if lowered == "/status":
-            display.render_status(
-                model_name=model.model,
-                workspace=workspace,
-                turns=turns,
-                total_steps=total_steps,
-                total_tool_calls=total_tool_calls,
-                total_elapsed=total_elapsed,
-                total_thinking=total_thinking,
-                total_usage=total_usage,
-                todo_summary=todo_store.format_summary(),
-            )
-            continue
-        if lowered == "/verbose":
-            display_config.verbose = not display_config.verbose
-            display.render_info(f"verbose: {'on' if display_config.verbose else 'off'}")
-            continue
-        if lowered == "/thinking":
-            display_config.show_thinking = not display_config.show_thinking
-            display.render_info(f"show_thinking: {'on' if display_config.show_thinking else 'off'}")
-            continue
-        if lowered == "/clear":
-            display.clear_screen()
-            continue
+            lowered = user_input.lower()
+            if lowered in {"exit", "quit"}:
+                break
+            if lowered == "/help":
+                display.render_help()
+                continue
+            if lowered == "/status":
+                display.render_status(
+                    model_name=model.model,
+                    workspace=workspace,
+                    turns=turns,
+                    total_steps=total_steps,
+                    total_tool_calls=total_tool_calls,
+                    total_elapsed=total_elapsed,
+                    total_thinking=total_thinking,
+                    total_usage=total_usage,
+                    todo_summary=todo_store.format_summary(),
+                )
+                continue
+            if lowered == "/verbose":
+                display_config.verbose = not display_config.verbose
+                display.render_info(f"verbose: {'on' if display_config.verbose else 'off'}")
+                continue
+            if lowered == "/thinking":
+                display_config.show_thinking = not display_config.show_thinking
+                display.render_info(
+                    f"show_thinking: {'on' if display_config.show_thinking else 'off'}"
+                )
+                continue
+            if lowered == "/clear":
+                display.clear_screen()
+                continue
 
-        memory_resolution = resolve_memory_slash_command(user_input, memory_manager)
-        if memory_resolution.action == "local_reply":
-            if memory_resolution.is_error:
-                display.render_error(memory_resolution.text)
-            else:
-                if (
-                    memory_manager is not None
-                    and memory_resolution.saved_record is not None
-                    and memory_resolution.saved_record.pinned
-                ):
-                    agent.context_manager.pin_constraint(
-                        memory_manager.format_pinned_constraint(memory_resolution.saved_record)
-                    )
-                display.render_info(memory_resolution.text)
-            continue
+            memory_resolution = resolve_memory_slash_command(user_input, memory_manager)
+            if memory_resolution.action == "local_reply":
+                if memory_resolution.is_error:
+                    display.render_error(memory_resolution.text)
+                else:
+                    if (
+                        memory_manager is not None
+                        and memory_resolution.saved_record is not None
+                        and memory_resolution.saved_record.pinned
+                    ):
+                        agent.context_manager.pin_constraint(
+                            memory_manager.format_pinned_constraint(memory_resolution.saved_record)
+                        )
+                    display.render_info(memory_resolution.text)
+                continue
 
-        resolution = resolve_skill_slash_command(user_input, active_skill_loader)
-        if resolution.action == "local_reply":
-            if resolution.is_error:
-                display.render_error(resolution.text)
-            else:
-                display.render_info(resolution.text)
-            continue
-        if resolution.action == "run_prompt" and resolution.skill_id is not None:
-            display.render_skill_badge(resolution.skill_id)
+            resolution = resolve_skill_slash_command(user_input, active_skill_loader)
+            if resolution.action == "local_reply":
+                if resolution.is_error:
+                    display.render_error(resolution.text)
+                else:
+                    display.render_info(resolution.text)
+                continue
+            if resolution.action == "run_prompt" and resolution.skill_id is not None:
+                display.render_skill_badge(resolution.skill_id)
 
-        try:
-            result = agent.run(resolution.text)
-        except ModelError as exc:
-            display.render_error(str(exc))
-            continue
-        except KeyboardInterrupt:
-            display.render_warning("Interrupted.")
-            continue
-        finally:
-            display.stop_spinner()
+            try:
+                result = agent.run(resolution.text)
+            except ModelError as exc:
+                display.render_error(str(exc))
+                continue
+            except KeyboardInterrupt:
+                display.render_warning("Interrupted.")
+                continue
+            finally:
+                display.stop_spinner()
 
-        turns += 1
-        total_steps += result.steps
-        total_tool_calls += result.tool_call_count
-        total_elapsed += result.elapsed_seconds
-        total_thinking += result.thinking_seconds
-        if result.usage is not None:
-            total_usage = result.usage if total_usage is None else total_usage.add(result.usage)
+            turns += 1
+            total_steps += result.steps
+            total_tool_calls += result.tool_call_count
+            total_elapsed += result.elapsed_seconds
+            total_thinking += result.thinking_seconds
+            if result.usage is not None:
+                total_usage = result.usage if total_usage is None else total_usage.add(result.usage)
 
-    return 0
+        return 0

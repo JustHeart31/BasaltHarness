@@ -6,6 +6,7 @@ from basalt_harness.hooks import HookRegistry
 from basalt_harness.memory.manager import MemoryManager
 from basalt_harness.memory.tools import create_memory_tools
 from basalt_harness.protocols import Tool
+from basalt_harness.sandbox.manager import EnvironmentManager
 from basalt_harness.skills import LoadSkillTool, SkillLoader
 from basalt_harness.subagent import RunSubagentTool, SubagentRunner
 from basalt_harness.todo import TodoStore, TodoWriteTool
@@ -33,11 +34,17 @@ def create_default_tool_handler(
     skill_loader: SkillLoader | None = None,
     memory_manager: MemoryManager | None = None,
     subagent_runner: SubagentRunner | None = None,
+    environment_manager: EnvironmentManager | None = None,
+    environment_name: str | None = None,
 ) -> ToolHandler:
-    """构建包含默认核心工具集的 ToolHandler；按需注册 load_skill、记忆与子 Agent 工具。"""
+    """构建包含默认核心工具集的 ToolHandler；按需注册 load_skill、记忆、子 Agent 与执行环境。"""
     store = todo_store if todo_store is not None else TodoStore()
     tools: list[Tool] = [
-        BashTool(cwd=workspace),
+        BashTool(
+            cwd=workspace,
+            environment_manager=environment_manager,
+            environment_name=environment_name,
+        ),
         ReadFileTool(workspace=workspace),
         WriteFileTool(workspace=workspace),
         EditFileTool(workspace=workspace),
