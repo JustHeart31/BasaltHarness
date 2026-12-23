@@ -1,5 +1,6 @@
 """模型层、工具层与 Agent 主循环共享的核心数据结构。"""
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias
 
@@ -40,12 +41,23 @@ class ToolCall:
 
     def to_openai_dict(self) -> dict[str, Any]:
         """序列化回 OpenAI assistant 消息中的 tool_calls 条目。"""
+        if self.parse_error is not None:
+            # 绝不将非法 JSON 原样回放给严格兼容接口，改为合法 JSON 包装以便模型结合 tool 错误自纠
+            serialized_arguments = (
+                json.dumps({"_invalid_arguments": self.raw_arguments}, ensure_ascii=False)
+                if self.raw_arguments
+                else "{}"
+            )
+        elif self.raw_arguments.strip():
+            serialized_arguments = self.raw_arguments
+        else:
+            serialized_arguments = json.dumps(self.arguments, ensure_ascii=False)
         return {
             "id": self.id,
             "type": "function",
             "function": {
                 "name": self.name,
-                "arguments": self.raw_arguments,
+                "arguments": serialized_arguments,
             },
         }
 

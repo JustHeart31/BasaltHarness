@@ -1,7 +1,11 @@
 """LocalEnvironment 安全隔离与 BashTool/SubagentRunner 接入离线单元测试。"""
 
+import os
+import subprocess
+import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -212,3 +216,64 @@ def test_bash_tool_sanitizes_env_by_default_and_routes_via_manager(
     sub_res = runner.run("run command", profile="worker")
     assert sub_res.content == "worker finished"
     assert docker_fake.commands == ["echo routed", "echo from-worker"]
+
+
+def test_local_environment_kills_process_group_and_reaps_on_keyboard_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """收到 KeyboardInterrupt 时应强杀整个子进程组并回收进程，不留孤儿进程。"""
+    pid_file = tmp_path / "grandchild.pid"
+    spawned: list[subprocess.Popen[str]] = []
+    real_popen = subprocess.Popen
+
+    def tracking_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        proc: subprocess.Popen[str] = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        real_communicate = proc.communicate
+
+        def interrupt_after_spawn(
+            input: str | None = None,
+            timeout: float | None = None,
+        ) -> tuple[str, str]:
+            del input, timeout
+            deadline = time.monotonic() + 3.0
+            while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
+                assert time.monotonic() < deadline, "grandchild pid file was not created"
+                time.sleep(0.02)
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(proc, "communicate", interrupt_after_spawn)
+        # 保留原始引用以免 lint 提示未使用
+        assert real_communicate is not None
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", tracking_popen)
+
+    env = LocalEnvironment()
+    env.start(EnvironmentConfig(workspace=tmp_path, default_timeout=10.0))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            env.execute(
+                ExecutionRequest(
+                    command=f"sleep 30 & echo $! > {pid_file}; wait",
+                    timeout=10.0,
+                )
+            )
+    finally:
+        env.close()
+
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None
+
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.02)
+    assert alive is False

@@ -180,6 +180,23 @@ def _truncate(text: str, max_chars: int) -> str:
     return f"{text[:head]}\n... [truncated {omitted} chars] ...\n{text[-tail:]}"
 
 
+def _workspace_root(workspace: Path | Workspace | None) -> Path | None:
+    """返回解析后的工作区根目录；未配置 workspace 时返回 None。"""
+    if workspace is None:
+        return None
+    return workspace.root if isinstance(workspace, Workspace) else workspace.expanduser().resolve()
+
+
+def _is_within_workspace(candidate: Path, root: Path | None) -> bool:
+    """校验候选路径解析符号链接后仍位于工作区根目录内；未配置工作区时恒返回 True。"""
+    if root is None:
+        return True
+    try:
+        return candidate.resolve().is_relative_to(root)
+    except (OSError, RuntimeError):
+        return False
+
+
 def _resolve_path(
     raw_path: Any,
     workspace: Path | Workspace | None,
@@ -189,10 +206,10 @@ def _resolve_path(
         return None, "Error: 'path' must be a non-empty string."
 
     candidate = Path(raw_path).expanduser()
-    if workspace is None:
+    root = _workspace_root(workspace)
+    if root is None:
         return candidate.resolve(), None
 
-    root = workspace.root if isinstance(workspace, Workspace) else workspace.expanduser().resolve()
     target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
     if not target.is_relative_to(root):
         return None, f"Error: path '{raw_path}' escapes workspace '{root}'."
@@ -424,12 +441,16 @@ class ListDirTool:
         if not target.is_dir():
             return f"Error: '{target}' is not a directory."
 
+        root = _workspace_root(self.workspace)
         entries: list[str] = []
         total_found = 0
         try:
             if not raw_recursive:
+                visible_children = [
+                    child for child in target.iterdir() if _is_within_workspace(child, root)
+                ]
                 children = sorted(
-                    target.iterdir(),
+                    visible_children,
                     key=lambda p: (not p.is_dir(), p.name.lower()),
                 )
                 for child in children:
@@ -445,15 +466,26 @@ class ListDirTool:
                         except OSError:
                             entries.append(child.name)
             else:
-                for dirpath, dirnames, filenames in os.walk(target):
-                    dirnames[:] = sorted(d for d in dirnames if d not in DEFAULT_IGNORE_DIRS)
-                    rel_dir = Path(dirpath).relative_to(target)
+                for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                    current_dir = Path(dirpath)
+                    if not _is_within_workspace(current_dir, root):
+                        dirnames[:] = []
+                        continue
+                    dirnames[:] = sorted(
+                        d
+                        for d in dirnames
+                        if d not in DEFAULT_IGNORE_DIRS
+                        and _is_within_workspace(current_dir / d, root)
+                    )
+                    rel_dir = current_dir.relative_to(target)
                     for dname in dirnames:
                         total_found += 1
                         if len(entries) < limit:
                             rel_entry = (rel_dir / dname).as_posix()
                             entries.append(f"{rel_entry}/")
                     for fname in sorted(filenames):
+                        if not _is_within_workspace(current_dir / fname, root):
+                            continue
                         total_found += 1
                         if len(entries) < limit:
                             rel_entry = (rel_dir / fname).as_posix()
@@ -533,15 +565,27 @@ class SearchFilesTool:
                 return f"Error: invalid regular expression: {exc}"
         needle = raw_pattern if case_sensitive else raw_pattern.lower()
 
+        root = _workspace_root(self.workspace)
         files_to_scan: list[tuple[Path, str]] = []
         if target.is_file():
-            files_to_scan.append((target, target.name))
+            if _is_within_workspace(target, root):
+                files_to_scan.append((target, target.name))
         elif target.is_dir():
-            for dirpath, dirnames, filenames in os.walk(target):
-                dirnames[:] = sorted(d for d in dirnames if d not in DEFAULT_IGNORE_DIRS)
-                rel_dir = Path(dirpath).relative_to(target)
+            for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                current_dir = Path(dirpath)
+                if not _is_within_workspace(current_dir, root):
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if d not in DEFAULT_IGNORE_DIRS and _is_within_workspace(current_dir / d, root)
+                )
+                rel_dir = current_dir.relative_to(target)
                 for fname in sorted(filenames):
-                    full = Path(dirpath) / fname
+                    full = current_dir / fname
+                    if not _is_within_workspace(full, root):
+                        continue
                     rel_posix = (rel_dir / fname).as_posix()
                     if glob_pattern is not None and not (
                         fnmatch.fnmatch(fname, glob_pattern)
@@ -557,6 +601,8 @@ class SearchFilesTool:
         truncated_matches = False
 
         for file_path, display_path in files_to_scan:
+            if not _is_within_workspace(file_path, root):
+                continue
             try:
                 if file_path.stat().st_size > _MAX_SEARCH_FILE_BYTES:
                     continue

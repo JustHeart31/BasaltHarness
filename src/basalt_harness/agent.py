@@ -131,109 +131,136 @@ class BasaltAgent:
             if active_handler is not None:
                 active_handler(event)
 
+        pending_user_snapshot: list[Message] | None = [
+            dict(msg) for msg in self.context_manager.messages
+        ]
         self.context_manager.add_user(prompt)
-        emit(RunStartedEvent(prompt=prompt))
+        try:
+            emit(RunStartedEvent(prompt=prompt))
 
-        run_start = time.perf_counter()
-        thinking_seconds = 0.0
-        total_usage: TokenUsage | None = None
-        steps = 0
-        tool_call_count = 0
-        last_content = ""
-        while True:
-            if self.max_steps is not None and steps >= self.max_steps:
-                if self.hooks is not None:
-                    self.hooks.run_stop(
-                        StopContext(
-                            content=last_content,
-                            steps=steps,
-                            stop_reason="max_steps",
-                            messages=tuple(self.context_manager.messages),
+            run_start = time.perf_counter()
+            thinking_seconds = 0.0
+            total_usage: TokenUsage | None = None
+            steps = 0
+            tool_call_count = 0
+            last_content = ""
+            while True:
+                if self.max_steps is not None and steps >= self.max_steps:
+                    if self.hooks is not None:
+                        self.hooks.run_stop(
+                            StopContext(
+                                content=last_content,
+                                steps=steps,
+                                stop_reason="max_steps",
+                                messages=tuple(self.context_manager.messages),
+                            )
                         )
+                    result = AgentResult(
+                        content=last_content,
+                        steps=steps,
+                        stop_reason="max_steps",
+                        tool_call_count=tool_call_count,
+                        messages=self.context_manager.messages,
+                        elapsed_seconds=time.perf_counter() - run_start,
+                        thinking_seconds=thinking_seconds,
+                        usage=total_usage,
                     )
-                result = AgentResult(
-                    content=last_content,
-                    steps=steps,
-                    stop_reason="max_steps",
-                    tool_call_count=tool_call_count,
-                    messages=self.context_manager.messages,
-                    elapsed_seconds=time.perf_counter() - run_start,
-                    thinking_seconds=thinking_seconds,
-                    usage=total_usage,
-                )
-                emit(RunCompletedEvent(result=result))
-                return result
+                    emit(RunCompletedEvent(result=result))
+                    return result
 
-            steps += 1
-            emit(StepStartedEvent(step=steps, max_steps=self.max_steps))
-            emit(ModelCallStartedEvent(step=steps))
-            model_start = time.perf_counter()
-            self.context_manager.prepare(model=self.model, current_user_prompt=prompt)
-            model_messages = self.context_manager.build_messages()
-            response = self.model.generate(model_messages, tools=self.tool_handler.schemas)
-            tool_call_count += len(response.tool_calls)
-            model_elapsed = (
-                response.elapsed_seconds
-                if response.elapsed_seconds is not None
-                else (time.perf_counter() - model_start)
-            )
-            thinking_seconds += model_elapsed
-            self.context_manager.record_usage(response.usage)
-            if response.usage is not None:
-                total_usage = (
-                    response.usage if total_usage is None else total_usage.add(response.usage)
+                steps += 1
+                emit(StepStartedEvent(step=steps, max_steps=self.max_steps))
+                emit(ModelCallStartedEvent(step=steps))
+                model_start = time.perf_counter()
+                self.context_manager.prepare(model=self.model, current_user_prompt=prompt)
+                model_messages = self.context_manager.build_messages()
+                response = self.model.generate(model_messages, tools=self.tool_handler.schemas)
+                tool_call_count += len(response.tool_calls)
+                model_elapsed = (
+                    response.elapsed_seconds
+                    if response.elapsed_seconds is not None
+                    else (time.perf_counter() - model_start)
                 )
-            emit(
-                ModelCallCompletedEvent(
-                    step=steps,
-                    response=response,
-                    elapsed_seconds=model_elapsed,
-                )
-            )
-            self.context_manager.add_assistant(response)
-            last_content = response.content or ""
-
-            # 终止条件：LLM 不再发起工具调用，并经由 StopHook 确认允许停止
-            if not response.tool_calls:
-                if self.hooks is not None:
-                    stop_decision = self.hooks.run_stop(
-                        StopContext(
-                            content=last_content,
-                            steps=steps,
-                            stop_reason="completed",
-                            messages=tuple(self.context_manager.messages),
-                        )
+                thinking_seconds += model_elapsed
+                self.context_manager.record_usage(response.usage)
+                if response.usage is not None:
+                    total_usage = (
+                        response.usage if total_usage is None else total_usage.add(response.usage)
                     )
-                    if not stop_decision.allow_stop:
-                        feedback = stop_decision.feedback or ""
-                        emit(StopHookContinuedEvent(step=steps, feedback=feedback))
-                        self.context_manager.add_user(feedback)
-                        continue
-                result = AgentResult(
-                    content=last_content,
-                    steps=steps,
-                    stop_reason="completed",
-                    tool_call_count=tool_call_count,
-                    messages=self.context_manager.messages,
-                    elapsed_seconds=time.perf_counter() - run_start,
-                    thinking_seconds=thinking_seconds,
-                    usage=total_usage,
-                )
-                emit(RunCompletedEvent(result=result))
-                return result
-
-            for call in response.tool_calls:
-                emit(ToolCallStartedEvent(step=steps, call=call))
-                tool_start = time.perf_counter()
-                output, is_error = self.tool_handler.handle_with_status(call, hooks=self.hooks)
-                tool_elapsed = time.perf_counter() - tool_start
                 emit(
-                    ToolCallCompletedEvent(
+                    ModelCallCompletedEvent(
                         step=steps,
-                        call=call,
-                        output=output,
-                        elapsed_seconds=tool_elapsed,
-                        is_error=is_error,
+                        response=response,
+                        elapsed_seconds=model_elapsed,
                     )
                 )
-                self.context_manager.add_tool(call.id, output)
+                self.context_manager.add_assistant(response)
+                pending_user_snapshot = None
+                last_content = response.content or ""
+
+                # 终止条件：LLM 不再发起工具调用，并经由 StopHook 确认允许停止
+                if not response.tool_calls:
+                    if self.hooks is not None:
+                        stop_decision = self.hooks.run_stop(
+                            StopContext(
+                                content=last_content,
+                                steps=steps,
+                                stop_reason="completed",
+                                messages=tuple(self.context_manager.messages),
+                            )
+                        )
+                        if not stop_decision.allow_stop:
+                            feedback = stop_decision.feedback or ""
+                            emit(StopHookContinuedEvent(step=steps, feedback=feedback))
+                            pending_user_snapshot = [
+                                dict(msg) for msg in self.context_manager.messages
+                            ]
+                            self.context_manager.add_user(feedback)
+                            continue
+                    result = AgentResult(
+                        content=last_content,
+                        steps=steps,
+                        stop_reason="completed",
+                        tool_call_count=tool_call_count,
+                        messages=self.context_manager.messages,
+                        elapsed_seconds=time.perf_counter() - run_start,
+                        thinking_seconds=thinking_seconds,
+                        usage=total_usage,
+                    )
+                    emit(RunCompletedEvent(result=result))
+                    return result
+
+                # 工具循环必须事务安全：一旦中断，为所有未落账的 tool_call 补齐合成错误消息，
+                # 防止留下孤立的 assistant(tool_calls) 永久毒化后续对话（HTTP 400）。
+                completed_tool_calls = 0
+                try:
+                    for call in response.tool_calls:
+                        emit(ToolCallStartedEvent(step=steps, call=call))
+                        tool_start = time.perf_counter()
+                        output, is_error = self.tool_handler.handle_with_status(
+                            call, hooks=self.hooks
+                        )
+                        tool_elapsed = time.perf_counter() - tool_start
+                        self.context_manager.add_tool(call.id, output)
+                        completed_tool_calls += 1
+                        emit(
+                            ToolCallCompletedEvent(
+                                step=steps,
+                                call=call,
+                                output=output,
+                                elapsed_seconds=tool_elapsed,
+                                is_error=is_error,
+                            )
+                        )
+                except BaseException:
+                    for remaining_call in response.tool_calls[completed_tool_calls:]:
+                        self.context_manager.add_tool(
+                            remaining_call.id,
+                            "Error: tool execution interrupted.",
+                        )
+                    raise
+        except BaseException:
+            # 若刚写入的 user 消息尚未获得 assistant 回复便中断，回滚以避免堆积连续 user 消息
+            if pending_user_snapshot is not None:
+                self.context_manager.messages[:] = pending_user_snapshot
+            raise

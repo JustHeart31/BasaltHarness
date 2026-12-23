@@ -103,7 +103,7 @@ def test_workspace_snapshots_diff_and_rollback_without_git(tmp_path: Path) -> No
     (root / "keep.txt").write_text("line1\nline2\n", encoding="utf-8")
     (root / "remove_me.txt").write_text("bye\n", encoding="utf-8")
     (root / "bin.dat").write_bytes(b"\x00\x01\x02")
-    # 超过快照上限的大文件会被忽略，不计入 diff
+    # 超过快照上限的大文件仅记录元数据（不占快照内存），未改动时不计入 diff
     (root / "huge.bin").write_bytes(b"X" * 2048)
 
     ws = Workspace(root, max_snapshot_file_bytes=1024)
@@ -281,3 +281,135 @@ def test_cli_interactive_snapshot_diff_and_rollback_commands(
     assert "+v2" in out
     assert "Rolled back to 'snap_0002'" in out
     assert note.read_text(encoding="utf-8") == "v1\n"
+
+
+def test_workspace_closed_guards_prevent_source_wipe_and_all_io(tmp_path: Path) -> None:
+    """P0-1: close()/discard() 后调用 diff/apply_to_source/rollback 等必须抛错，绝不清空源目录。"""
+    source = tmp_path / "src_repo"
+    source.mkdir()
+    (source / "important.txt").write_text("keep me\n", encoding="utf-8")
+    (source / "nested").mkdir()
+    (source / "nested" / "data.txt").write_text("precious\n", encoding="utf-8")
+
+    ws = Workspace(source, mode="copy")
+    ws.write_text("important.txt", "modified in copy\n")
+    ws.discard()
+    # 重复 close/discard 保持幂等
+    ws.close()
+    assert ws.is_closed is True
+
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.apply_to_source()
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.diff()
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.changed_files()
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.rollback()
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.snapshot("after-close")
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.list_files()
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.resolve_path("important.txt")
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.read_text("important.txt")
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.write_text("important.txt", "nope")
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        ws.delete_file("important.txt")
+
+    # 源目录文件必须毫发无损
+    assert (source / "important.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert (source / "nested" / "data.txt").read_text(encoding="utf-8") == "precious\n"
+
+    # direct 模式关闭后同样拒绝继续访问，且不删除源目录
+    direct = Workspace(source, mode="direct")
+    direct.close()
+    with pytest.raises(WorkspaceError, match="Workspace is closed"):
+        direct.diff()
+    assert (source / "important.txt").is_file()
+
+
+def test_workspace_large_file_tracking_diff_apply_and_rollback(tmp_path: Path) -> None:
+    """P0-2: 超过 max_snapshot_file_bytes 的文件应按摘要追踪，避免误删与静默丢弃并控制快照内存。"""
+    source = tmp_path / "src_large"
+    source.mkdir()
+    (source / "grow.dat").write_bytes(b"small-init")
+    (source / "stay_big.dat").write_bytes(b"A" * 2048)
+    (source / "edit_big.dat").write_bytes(b"B" * 2048)
+    (source / "shrink_big.dat").write_bytes(b"C" * 2048)
+    (source / "drop_big.dat").write_bytes(b"D" * 2048)
+
+    with Workspace(source, mode="copy", max_snapshot_file_bytes=1024) as ws:
+        base = ws.snapshots[0]
+        # 大文件字节不驻留快照内存，仅记录元数据
+        assert "grow.dat" in base.files
+        assert "stay_big.dat" not in base.files
+        assert "stay_big.dat" in base.large_files
+        assert base.large_files["stay_big.dat"].size == 2048
+        assert base.file_count == 5
+
+        # 1) 小文件增长超过阈值：应判为 modified，绝不能判为 deleted
+        grown_payload = b"G" * 3000
+        (ws.root / "grow.dat").write_bytes(grown_payload)
+        # 2) 新增超限大文件：应判为 added
+        added_payload = b"N" * 2500
+        (ws.root / "new_big.dat").write_bytes(added_payload)
+        # 3) 原超限大文件同体积修改：SHA-256 变化 -> modified
+        edited_payload = b"E" * 2048
+        (ws.root / "edit_big.dat").write_bytes(edited_payload)
+        # 4) 原超限大文件缩小到阈值以下：modified
+        shrunk_payload = b"tiny"
+        (ws.root / "shrink_big.dat").write_bytes(shrunk_payload)
+        # 5) 原超限大文件删除：deleted
+        (ws.root / "drop_big.dat").unlink()
+
+        ws_diff = ws.diff()
+        assert [c.path for c in ws_diff.added] == ["new_big.dat"]
+        assert [c.path for c in ws_diff.modified] == [
+            "edit_big.dat",
+            "grow.dat",
+            "shrink_big.dat",
+        ]
+        assert [c.path for c in ws_diff.deleted] == ["drop_big.dat"]
+        # 未修改的 stay_big.dat 不在 diff 中
+        assert all(c.path != "stay_big.dat" for c in ws_diff.changes)
+
+        # 拍摄新快照后仍不将超限大文件载入 files 内存
+        after_snap = ws.snapshot("after-large-edits")
+        assert "grow.dat" not in after_snap.files
+        assert "grow.dat" in after_snap.large_files
+        assert "new_big.dat" not in after_snap.files
+        assert "new_big.dat" in after_snap.large_files
+
+        # apply_to_source 流式合回：绝不删除 grow.dat，且 new_big.dat 与各类修改准确落盘
+        ws.apply_to_source()
+        assert (source / "grow.dat").read_bytes() == grown_payload
+        assert (source / "new_big.dat").read_bytes() == added_payload
+        assert (source / "edit_big.dat").read_bytes() == edited_payload
+        assert (source / "shrink_big.dat").read_bytes() == shrunk_payload
+        assert (source / "stay_big.dat").read_bytes() == b"A" * 2048
+        assert not (source / "drop_big.dat").exists()
+
+    # 验证大文件场景下的 rollback 行为
+    rb_dir = tmp_path / "rb_large"
+    rb_dir.mkdir()
+    (rb_dir / "small.dat").write_bytes(b"orig-small")
+    (rb_dir / "pre_big.dat").write_bytes(b"P" * 2048)
+
+    ws_rb = Workspace(rb_dir, mode="direct", max_snapshot_file_bytes=1024)
+    # 小文件长大 + 新增超限大文件均可精确回滚
+    (rb_dir / "small.dat").write_bytes(b"Z" * 3000)
+    (rb_dir / "added_big.dat").write_bytes(b"Q" * 3000)
+    ws_rb.rollback()
+    assert (rb_dir / "small.dat").read_bytes() == b"orig-small"
+    assert not (rb_dir / "added_big.dat").exists()
+    assert (rb_dir / "pre_big.dat").read_bytes() == b"P" * 2048
+
+    # 若基线时即超限的大文件被修改，rollback 应原子报错而非 KeyError 或半回滚
+    (rb_dir / "small.dat").write_bytes(b"changed-small")
+    (rb_dir / "pre_big.dat").write_bytes(b"X" * 2048)
+    with pytest.raises(WorkspaceError, match="max_snapshot_file_bytes"):
+        ws_rb.rollback()
+    assert (rb_dir / "small.dat").read_bytes() == b"changed-small"

@@ -2,6 +2,7 @@
 
 import contextlib
 import difflib
+import hashlib
 import os
 import shutil
 import subprocess
@@ -34,6 +35,7 @@ DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
 )
 _DEFAULT_IGNORE_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
 _VALID_MODES: frozenset[str] = frozenset({"direct", "worktree", "copy"})
+_HASH_CHUNK_BYTES: int = 65_536
 
 
 class WorkspaceError(RuntimeError):
@@ -118,6 +120,30 @@ def _is_git_repo_with_head(path: Path) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class LargeFileMeta:
+    """超过快照字节上限的大文件元数据（仅记录体积与 SHA-256 摘要，避免占用快照内存）。"""
+
+    size: int
+    sha256: str
+
+
+def _hash_bytes(data: bytes) -> LargeFileMeta:
+    """计算内存字节串的体积与 SHA-256 摘要。"""
+    return LargeFileMeta(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+
+def _hash_file_streaming(file_path: Path) -> LargeFileMeta:
+    """流式计算大文件的体积与 SHA-256 摘要，避免将整文件载入内存。"""
+    hasher = hashlib.sha256()
+    total_size = 0
+    with file_path.open("rb") as fh:
+        while chunk := fh.read(_HASH_CHUNK_BYTES):
+            total_size += len(chunk)
+            hasher.update(chunk)
+    return LargeFileMeta(size=total_size, sha256=hasher.hexdigest())
+
+
+@dataclass(frozen=True, slots=True)
 class FileChange:
     """单个受管文件的变更记录与可选 unified diff。"""
 
@@ -128,16 +154,18 @@ class FileChange:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceSnapshot:
-    """工作区某时刻的文件字节快照（只读）。"""
+    """工作区某时刻的文件字节快照（只读）；超限大文件仅保存元数据以控制内存占用。"""
 
     snapshot_id: str
     label: str
     created_at: str
     file_count: int
     files: Mapping[str, bytes] = field(default_factory=dict)
+    large_files: Mapping[str, LargeFileMeta] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "files", MappingProxyType(dict(self.files)))
+        object.__setattr__(self, "large_files", MappingProxyType(dict(self.large_files)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,8 +366,14 @@ class Workspace:
         """返回按创建时间排序的全部快照元数据元组。"""
         return tuple(self._snapshots)
 
+    def _ensure_open(self) -> None:
+        """校验工作区尚未关闭，防止释放隔离目录后继续访问或误删源目录。"""
+        if self._closed:
+            raise WorkspaceError("Workspace is closed.")
+
     def resolve_path(self, raw_path: str | Path) -> Path:
         """解析路径并校验必须位于当前工作区内，禁止 ../ 或符号链接越界。"""
+        self._ensure_open()
         if isinstance(raw_path, str) and not raw_path.strip():
             raise WorkspaceError("Path must be non-empty.")
 
@@ -353,6 +387,7 @@ class Workspace:
 
     def list_files(self) -> tuple[str, ...]:
         """有序返回工作区内受管文件的 POSIX 相对路径（跳过忽略目录与越界符号链接）。"""
+        self._ensure_open()
         paths: list[str] = []
         for dirpath, dirnames, filenames in os.walk(self._root, followlinks=False):
             current_dir = Path(dirpath)
@@ -365,27 +400,34 @@ class Workspace:
                     resolved = file_path.resolve()
                     if not resolved.is_relative_to(self._root) or not file_path.is_file():
                         continue
-                except OSError:
+                except (OSError, RuntimeError):
                     continue
                 paths.append(file_path.relative_to(self._root).as_posix())
         paths.sort()
         return tuple(paths)
 
-    def _capture_files(self) -> dict[str, bytes]:
-        """扫描工作区中未超过大小上限的受管文件字节快照。"""
+    def _capture_files(self) -> tuple[dict[str, bytes], dict[str, LargeFileMeta]]:
+        """扫描工作区受管文件：小文件缓存完整字节，超限大文件仅记录体积与流式 SHA-256。"""
         captured: dict[str, bytes] = {}
+        large_files: dict[str, LargeFileMeta] = {}
         for rel_path in self.list_files():
             file_path = self._root / rel_path
             try:
                 if file_path.stat().st_size > self._max_snapshot_file_bytes:
+                    large_files[rel_path] = _hash_file_streaming(file_path)
                     continue
-                captured[rel_path] = file_path.read_bytes()
+                data = file_path.read_bytes()
+                if len(data) > self._max_snapshot_file_bytes:
+                    large_files[rel_path] = _hash_bytes(data)
+                else:
+                    captured[rel_path] = data
             except OSError:
                 continue
-        return captured
+        return captured, large_files
 
     def read_text(self, path: str | Path) -> str:
         """安全读取工作区内 UTF-8 文本文件。"""
+        self._ensure_open()
         target = self.resolve_path(path)
         if not target.exists():
             raise WorkspaceError(f"File not found: '{target}'.")
@@ -399,6 +441,7 @@ class Workspace:
 
     def write_text(self, path: str | Path, content: str) -> Path:
         """安全写入工作区内 UTF-8 文本文件（自动创建父目录）。"""
+        self._ensure_open()
         target = self.resolve_path(path)
         if target.is_dir():
             raise WorkspaceError(f"Path is a directory: '{target}'.")
@@ -408,6 +451,7 @@ class Workspace:
 
     def delete_file(self, path: str | Path) -> bool:
         """安全删除工作区内指定文件；不存在时返回 False。"""
+        self._ensure_open()
         target = self.resolve_path(path)
         if not target.exists():
             return False
@@ -419,15 +463,17 @@ class Workspace:
 
     def snapshot(self, label: str = "") -> WorkspaceSnapshot:
         """拍摄当前工作区文件快照并返回只读 WorkspaceSnapshot。"""
+        self._ensure_open()
         self._snapshot_seq += 1
         snapshot_id = f"snap_{self._snapshot_seq:04d}"
-        files = self._capture_files()
+        files, large_files = self._capture_files()
         snap = WorkspaceSnapshot(
             snapshot_id=snapshot_id,
             label=label.strip() or snapshot_id,
             created_at=_utc_now_iso(),
-            file_count=len(files),
+            file_count=len(files) + len(large_files),
             files=files,
+            large_files=large_files,
         )
         self._snapshots.append(snap)
         self._snapshot_map[snapshot_id] = snap
@@ -452,49 +498,91 @@ class Workspace:
 
     def diff(self, snapshot_id: str | None = None) -> WorkspaceDiff:
         """计算当前工作区相对基线（或指定快照）的新增、修改、删除与 unified diff。"""
+        self._ensure_open()
         base = self._resolve_snapshot(snapshot_id, default_last=False)
-        current = self._capture_files()
-        all_paths = sorted(set(base.files) | set(current))
+        current_files, current_large = self._capture_files()
+        all_paths = sorted(
+            set(base.files) | set(base.large_files) | set(current_files) | set(current_large)
+        )
 
         changes: list[FileChange] = []
         for rel_path in all_paths:
             old_bytes = base.files.get(rel_path)
-            new_bytes = current.get(rel_path)
-            if old_bytes is None and new_bytes is not None:
-                changes.append(
-                    FileChange(
-                        path=rel_path,
-                        kind="added",
-                        diff=_compute_unified_diff(rel_path, None, new_bytes),
+            old_large = base.large_files.get(rel_path)
+            new_bytes = current_files.get(rel_path)
+            new_large = current_large.get(rel_path)
+
+            old_exists = old_bytes is not None or old_large is not None
+            new_exists = new_bytes is not None or new_large is not None
+
+            if not old_exists and new_exists:
+                if new_bytes is not None:
+                    diff_text = _compute_unified_diff(rel_path, None, new_bytes)
+                else:
+                    assert new_large is not None
+                    diff_text = (
+                        f"(large file added: {new_large.size} bytes, "
+                        f"sha256={new_large.sha256[:12]})"
                     )
-                )
-            elif old_bytes is not None and new_bytes is None:
-                changes.append(
-                    FileChange(
-                        path=rel_path,
-                        kind="deleted",
-                        diff=_compute_unified_diff(rel_path, old_bytes, None),
+                changes.append(FileChange(path=rel_path, kind="added", diff=diff_text))
+            elif old_exists and not new_exists:
+                if old_bytes is not None:
+                    diff_text = _compute_unified_diff(rel_path, old_bytes, None)
+                else:
+                    assert old_large is not None
+                    diff_text = (
+                        f"(large file deleted: {old_large.size} bytes, "
+                        f"sha256={old_large.sha256[:12]})"
                     )
-                )
-            elif old_bytes is not None and new_bytes is not None and old_bytes != new_bytes:
-                changes.append(
-                    FileChange(
-                        path=rel_path,
-                        kind="modified",
-                        diff=_compute_unified_diff(rel_path, old_bytes, new_bytes),
+                changes.append(FileChange(path=rel_path, kind="deleted", diff=diff_text))
+            elif old_bytes is not None and new_bytes is not None:
+                if old_bytes != new_bytes:
+                    changes.append(
+                        FileChange(
+                            path=rel_path,
+                            kind="modified",
+                            diff=_compute_unified_diff(rel_path, old_bytes, new_bytes),
+                        )
                     )
-                )
+            else:
+                old_meta = old_large if old_large is not None else _hash_bytes(old_bytes or b"")
+                new_meta = new_large if new_large is not None else _hash_bytes(new_bytes or b"")
+                if old_meta != new_meta:
+                    changes.append(
+                        FileChange(
+                            path=rel_path,
+                            kind="modified",
+                            diff=(
+                                f"(large file changed: {old_meta.size} -> {new_meta.size} bytes, "
+                                f"sha256={new_meta.sha256[:12]})"
+                            ),
+                        )
+                    )
 
         return WorkspaceDiff(base_snapshot_id=base.snapshot_id, changes=tuple(changes))
 
     def changed_files(self, snapshot_id: str | None = None) -> tuple[FileChange, ...]:
         """返回相对基线（或指定快照）发生变更的文件列表。"""
+        self._ensure_open()
         return self.diff(snapshot_id).changes
 
     def rollback(self, snapshot_id: str | None = None) -> WorkspaceDiff:
         """将工作区精确回滚到最新（或指定）快照，返回被撤销的变更集合。"""
+        self._ensure_open()
         target = self._resolve_snapshot(snapshot_id, default_last=True)
         undone = self.diff(target.snapshot_id)
+
+        unrestorable = [
+            change.path
+            for change in undone.changes
+            if change.kind != "added" and change.path not in target.files
+        ]
+        if unrestorable:
+            listed = ", ".join(unrestorable)
+            raise WorkspaceError(
+                f"Cannot rollback to '{target.snapshot_id}': large file(s) exceeded "
+                f"max_snapshot_file_bytes and have no stored content: {listed}."
+            )
 
         for change in undone.changes:
             file_path = self._root / change.path
@@ -511,6 +599,7 @@ class Workspace:
 
     def apply_to_source(self) -> WorkspaceDiff:
         """将隔离副本相对基线的改动精确合回 `source_root`（仅隔离模式可用）。"""
+        self._ensure_open()
         if not self.is_isolated:
             raise WorkspaceError("apply_to_source() is only available for isolated workspaces.")
         ws_diff = self.diff()
@@ -526,9 +615,10 @@ class Workspace:
                     src_target.unlink()
                     _cleanup_empty_parents(src_target, self._source_root)
             else:
-                src_bytes = (self._root / change.path).read_bytes()
+                src_file = self._root / change.path
                 src_target.parent.mkdir(parents=True, exist_ok=True)
-                src_target.write_bytes(src_bytes)
+                with src_file.open("rb") as src_fh, src_target.open("wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, length=_HASH_CHUNK_BYTES)
 
         return ws_diff
 

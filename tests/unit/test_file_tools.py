@@ -1,5 +1,6 @@
 """ReadFileTool、WriteFileTool 与 EditFileTool 的离线单元测试。"""
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -7,10 +8,16 @@ import pytest
 from basalt_harness import (
     EditFileTool,
     ListDirTool,
+    ModelResponse,
     ReadFileTool,
     SearchFilesTool,
+    ToolCall,
+    Workspace,
     WriteFileTool,
+    cli,
 )
+from basalt_harness.models.openai_compat import OpenAICompatModel
+from basalt_harness.types import Message, ToolSchema
 
 
 def test_read_file_reads_lines_range_and_respects_limits(tmp_path: Path) -> None:
@@ -207,3 +214,146 @@ def test_list_dir_and_search_files_cover_discovery_filters_and_boundary(tmp_path
     )
     assert "No matches" in searcher.execute({"pattern": "SECRET_MARKER"})
     assert "escapes workspace" in searcher.execute({"pattern": "x", "path": ".."})
+
+
+def test_search_files_and_list_dir_block_escaping_symlinks(tmp_path: Path) -> None:
+    """P0-4: list_dir 与 search_files 应拦截逃逸工作区的符号链接，绝不泄露外部内容或元数据。"""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_secret = outside_dir / "secret.txt"
+    secret_payload = "TOP_SECRET_EXTERNAL_PAYLOAD_12345\n"
+    outside_secret.write_text(secret_payload, encoding="utf-8")
+    outside_size = len(secret_payload.encode("utf-8"))
+
+    workspace = tmp_path / "ws"
+    (workspace / "nested").mkdir(parents=True)
+    safe_file = workspace / "safe.txt"
+    safe_file.write_text("SAFE_INTERNAL_MARKER\n", encoding="utf-8")
+
+    # 逃逸符号链接：顶层文件、顶层目录、断链与嵌套文件
+    (workspace / "escape_file.txt").symlink_to(outside_secret)
+    (workspace / "escape_dir").symlink_to(outside_dir)
+    (workspace / "broken_escape.txt").symlink_to(outside_dir / "nonexistent.txt")
+    (workspace / "nested" / "deep_escape.txt").symlink_to(outside_secret)
+    # 合法的工作区内部符号链接与循环符号链接
+    (workspace / "internal_link.txt").symlink_to(safe_file)
+    (workspace / "loop_a").symlink_to(workspace / "loop_b")
+    (workspace / "loop_b").symlink_to(workspace / "loop_a")
+
+    ws_obj = Workspace(workspace)
+
+    for ws_arg in (workspace, ws_obj):
+        lister = ListDirTool(workspace=ws_arg)
+        searcher = SearchFilesTool(workspace=ws_arg)
+
+        top = lister.execute({})
+        assert "safe.txt" in top
+        assert "internal_link.txt" in top
+        assert "nested/" in top
+        assert "escape_file.txt" not in top
+        assert "escape_dir" not in top
+        assert "broken_escape.txt" not in top
+        assert f"({outside_size} bytes)" not in top
+
+        rec = lister.execute({"recursive": True})
+        assert "safe.txt" in rec
+        assert "nested/" in rec
+        assert "escape_file.txt" not in rec
+        assert "escape_dir" not in rec
+        assert "broken_escape.txt" not in rec
+        assert "deep_escape.txt" not in rec
+
+        # search_files 绝不能通过符号链接读取工作区外文件内容
+        assert "No matches" in searcher.execute({"pattern": "TOP_SECRET_EXTERNAL_PAYLOAD"})
+        assert "escapes workspace" in searcher.execute(
+            {"pattern": "TOP_SECRET", "path": "escape_file.txt"}
+        )
+        assert "escapes workspace" in searcher.execute(
+            {"pattern": "TOP_SECRET", "path": "escape_dir"}
+        )
+
+        # 合法的内部文件与内部符号链接仍可正常命中
+        safe_hits = searcher.execute({"pattern": "SAFE_INTERNAL_MARKER"})
+        assert "safe.txt:1:" in safe_hits
+        assert "internal_link.txt:1:" in safe_hits
+
+
+def test_cli_default_without_cwd_enforces_workspace_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """P0-3: cli.main() 省略 --cwd 时也应向主 Agent 文件工具传入已解析工作区，禁止越界读写。"""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("DO_NOT_LEAK\n", encoding="utf-8")
+
+    workspace = tmp_path / "proj"
+    workspace.mkdir()
+    (workspace / "inside.txt").write_text("ok\n", encoding="utf-8")
+    monkeypatch.chdir(workspace)
+
+    captured_tool_messages: list[Message] = []
+
+    class _EscapeProbeModel:
+        def __init__(self) -> None:
+            self.model = "stub-model"
+            self._step = 0
+
+        def generate(
+            self,
+            messages: Sequence[Message],
+            tools: Sequence[ToolSchema] = (),
+        ) -> ModelResponse:
+            self._step += 1
+            if self._step == 1:
+                return ModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc_read",
+                            name="read_file",
+                            arguments={"path": "../outside_secret.txt"},
+                        ),
+                        ToolCall(
+                            id="tc_list",
+                            name="list_dir",
+                            arguments={"path": ".."},
+                        ),
+                        ToolCall(
+                            id="tc_search",
+                            name="search_files",
+                            arguments={"pattern": "DO_NOT_LEAK", "path": ".."},
+                        ),
+                        ToolCall(
+                            id="tc_write",
+                            name="write_file",
+                            arguments={"path": "../outside_secret.txt", "content": "pwned"},
+                        ),
+                        ToolCall(
+                            id="tc_edit",
+                            name="edit_file",
+                            arguments={
+                                "path": "../outside_secret.txt",
+                                "old_text": "DO_NOT_LEAK",
+                                "new_text": "pwned",
+                            },
+                        ),
+                    ),
+                )
+            captured_tool_messages.extend(m for m in messages if m.get("role") == "tool")
+            return ModelResponse(content="done")
+
+    monkeypatch.setattr(
+        OpenAICompatModel,
+        "from_env",
+        classmethod(lambda cls, environ: _EscapeProbeModel()),
+    )
+
+    exit_code = cli.main(["--quiet", "--no-memory", "--no-subagent", "probe boundary"])
+    assert exit_code == 0
+    assert len(captured_tool_messages) == 5
+    for msg in captured_tool_messages:
+        content = str(msg.get("content", ""))
+        assert "escapes workspace" in content
+        assert "DO_NOT_LEAK" not in content
+    assert outside_secret.read_text(encoding="utf-8") == "DO_NOT_LEAK\n"

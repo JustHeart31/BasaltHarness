@@ -16,6 +16,11 @@ class ModelError(RuntimeError):
     """模型请求失败或响应格式无法解析时抛出的异常。"""
 
 
+def _reject_json_constant(value: str) -> Any:
+    """拒绝非标准 JSON 浮点常量（NaN / Infinity / -Infinity）。"""
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
 def _extract_int(mapping: dict[str, Any], *keys: str) -> int | None:
     """从字典中按优先级提取非布尔的整数值。"""
     for key in keys:
@@ -81,10 +86,12 @@ def parse_openai_message(
         parse_error: str | None = None
         if raw_args_str.strip():
             try:
-                loaded = json.loads(raw_args_str)
+                loaded = json.loads(raw_args_str, parse_constant=_reject_json_constant)
             except json.JSONDecodeError as exc:
                 # 保留格式错误信息交由主循环回传给模型，而不是在此直接崩溃
                 parse_error = f"invalid JSON arguments: {exc.msg}"
+            except ValueError as exc:
+                parse_error = f"invalid JSON arguments: {exc}"
             else:
                 if isinstance(loaded, dict):
                     parsed_args = loaded

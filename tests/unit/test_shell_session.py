@@ -1,7 +1,11 @@
 """有状态终端（ShellSession / ShellSessionManager / SessionLocalEnvironment）离线测试。"""
 
+import os
+import selectors
+import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -301,3 +305,91 @@ def test_bash_tool_schema_exposes_persistent_session_semantics(tmp_path: Path) -
     assert "persistent bash session" in session_bash.schema.description
     assert "persist across calls" in session_bash.schema.description
     assert "persistent bash session" not in local_bash.schema.description
+
+
+def test_shell_session_destroys_process_and_recovers_on_keyboard_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """ShellSession 执行中被 KeyboardInterrupt 中断时应销毁进程组，下一条命令干净重建且不泄漏哨兵。"""
+    pid_file = tmp_path / "session_child.pid"
+    session = ShellSession(session_id="interrupt-test")
+    session.start(EnvironmentConfig(workspace=tmp_path, default_timeout=10.0))
+    try:
+        setup_res = session.execute(ExecutionRequest(command="export BEFORE_INT=1"))
+        assert setup_res.ok is True
+
+        real_selector_cls = selectors.DefaultSelector
+        injected = False
+
+        class _InterruptingSelector:
+            def __init__(self) -> None:
+                self._inner = real_selector_cls()
+
+            def register(self, fileobj: Any, events: int, data: Any = None) -> Any:
+                return self._inner.register(fileobj, events, data)
+
+            def unregister(self, fileobj: Any) -> Any:
+                return self._inner.unregister(fileobj)
+
+            def select(self, timeout: float | None = None) -> list[tuple[Any, int]]:
+                nonlocal injected
+                end = time.monotonic() + (3.0 if timeout is None else timeout)
+                while True:
+                    if (
+                        not injected
+                        and pid_file.exists()
+                        and pid_file.read_text(encoding="utf-8").strip()
+                    ):
+                        injected = True
+                        raise KeyboardInterrupt()
+                    rem = end - time.monotonic()
+                    if rem <= 0:
+                        return []
+                    events = self._inner.select(timeout=min(rem, 0.02))
+                    if events:
+                        return events
+
+            def close(self) -> None:
+                self._inner.close()
+
+        monkeypatch.setattr(selectors, "DefaultSelector", _InterruptingSelector)
+        with pytest.raises(KeyboardInterrupt):
+            session.execute(
+                ExecutionRequest(
+                    command=f"sleep 30 & echo $! > {pid_file}; wait; echo LATE_OUTPUT",
+                    timeout=10.0,
+                )
+            )
+        monkeypatch.setattr(selectors, "DefaultSelector", real_selector_cls)
+
+        assert session.is_alive is False
+
+        # 被中断的子进程必须已经连同进程组一并终止
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        child_alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                child_alive = False
+                break
+            time.sleep(0.02)
+        assert child_alive is False
+
+        # 下一条命令应立即重建干净会话，不残留旧状态、延迟输出或内部哨兵
+        next_res = session.execute(
+            ExecutionRequest(
+                command="echo CLEAN_NEXT state=${BEFORE_INT:-NONE}",
+                timeout=3.0,
+            )
+        )
+        assert next_res.ok is True
+        assert next_res.stdout == "CLEAN_NEXT state=NONE\n"
+        assert next_res.stderr == ""
+        assert "LATE_OUTPUT" not in next_res.stdout
+        assert "__BASALT_OUT_" not in next_res.stdout
+        assert next_res.elapsed_seconds < 1.5
+    finally:
+        session.close()

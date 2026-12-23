@@ -15,7 +15,7 @@ from basalt_harness.models.openai_compat import (
     parse_openai_message,
     parse_openai_usage,
 )
-from basalt_harness.types import TokenUsage, ToolSchema
+from basalt_harness.types import TokenUsage, ToolCall, ToolSchema
 
 
 def test_parse_openai_message_text_only() -> None:
@@ -227,3 +227,77 @@ def test_openai_compat_model_retries_remote_disconnected_and_wraps_model_error(
         model.generate([{"role": "user", "content": "hi"}])
 
     assert attempts == 3
+
+
+def test_parse_openai_message_rejects_non_standard_json_constants() -> None:
+    """parse_openai_message 应拒绝 NaN / Infinity / -Infinity 并转为 parse_error。"""
+    resp = parse_openai_message(
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_nan",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": '{"timeout": NaN}'},
+                },
+                {
+                    "id": "call_inf",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": '{"timeout": Infinity}'},
+                },
+                {
+                    "id": "call_ninf",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": '{"timeout": -Infinity}'},
+                },
+            ],
+        }
+    )
+
+    assert len(resp.tool_calls) == 3
+    for call, token in zip(resp.tool_calls, ("NaN", "Infinity", "-Infinity"), strict=True):
+        assert call.arguments == {}
+        assert call.parse_error is not None
+        assert "invalid JSON arguments" in call.parse_error
+        assert token in call.parse_error
+
+        # 回放序列化必须产出严格合法的 JSON（不含裸 NaN/Infinity）
+        serialized = call.to_openai_dict()["function"]["arguments"]
+        parsed = json.loads(
+            serialized,
+            parse_constant=lambda bad: (_ for _ in ()).throw(ValueError(bad)),
+        )
+        assert parsed == {"_invalid_arguments": call.raw_arguments}
+
+
+def test_tool_call_to_openai_dict_sanitizes_invalid_and_empty_arguments() -> None:
+    """ToolCall.to_openai_dict 对解析错误、空字符串与正常参数均应输出合法 JSON。"""
+    broken = ToolCall(
+        id="c_broken",
+        name="read_file",
+        raw_arguments='{"path": "a.txt"',
+        parse_error="invalid JSON arguments: Expecting ',' delimiter",
+    )
+    assert json.loads(broken.to_openai_dict()["function"]["arguments"]) == {
+        "_invalid_arguments": '{"path": "a.txt"'
+    }
+
+    empty_err = ToolCall(
+        id="c_empty_err",
+        name="read_file",
+        raw_arguments="",
+        parse_error="invalid JSON arguments: empty",
+    )
+    assert empty_err.to_openai_dict()["function"]["arguments"] == "{}"
+
+    empty_ok = ToolCall(id="c_empty_ok", name="list_dir", arguments={}, raw_arguments="")
+    assert empty_ok.to_openai_dict()["function"]["arguments"] == "{}"
+
+    valid = ToolCall(
+        id="c_valid",
+        name="bash",
+        arguments={"command": "ls"},
+        raw_arguments='{"command": "ls"}',
+    )
+    assert valid.to_openai_dict()["function"]["arguments"] == '{"command": "ls"}'

@@ -1,6 +1,8 @@
 """可扩展的 Agent Hook 机制：PreToolHook、PostToolHook、StopHook 及内置检查器。"""
 
+import ast
 import re
+import shlex
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -17,6 +19,283 @@ DEFAULT_BLOCKED_BASH_PATTERNS: tuple[str, ...] = (
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _DEFAULT_STOP_FEEDBACK = "Please continue and complete the remaining checks before stopping."
+
+# 通用 Fork Bomb 检测（不依赖函数名是否为 `:`）
+_FORK_BOMB_RE = re.compile(
+    r"(?:^|[;\n|&])\s*(?:function\s+)?(?P<fn>[A-Za-z_:][A-Za-z0-9_:-]*)\s*(?:\(\s*\))?\s*\{\s*"
+    r"[^}]*(?<![A-Za-z0-9_-])(?P=fn)\s*(?:\|\s*(?P=fn)[^}]*&|&[^}]*(?<![A-Za-z0-9_-])(?P=fn)\s*&)[^}]*\}",
+    re.DOTALL,
+)
+_ENV_ASSIGN_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_COMMAND_SUB_RE = re.compile(r"\$\(([^()]+)\)|`([^`]+)`")
+_PYTHON_CMD_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_SHELL_CMD_NAMES: frozenset[str] = frozenset({"sh", "bash", "dash", "zsh", "ksh", "ash"})
+_WRAPPER_CMD_NAMES: frozenset[str] = frozenset(
+    {"sudo", "doas", "env", "command", "builtin", "nohup", "nice", "ionice", "time", "exec"}
+)
+_WRAPPERS_WITH_OPT_ARG: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-T", "-r", "-t", "-U", "-D"}),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "-C", "-S"}),
+    "nice": frozenset({"-n"}),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u"}),
+}
+_POWER_CMD_NAMES: frozenset[str] = frozenset({"shutdown", "reboot", "poweroff", "halt"})
+_SYSTEMCTL_POWER_ACTIONS: frozenset[str] = frozenset(
+    {"poweroff", "reboot", "halt", "kexec", "suspend", "hibernate"}
+)
+_CATASTROPHIC_RM_TARGETS: frozenset[str] = frozenset(
+    {"/", "/*", "/.", "/..", "/.*", "~", "~/", "$HOME", "${HOME}"}
+)
+_SEGMENT_SEPARATORS: frozenset[str] = frozenset({";", "&&", "||", "|", "&", "\n", "(", ")"})
+_MAX_INDIRECTION_DEPTH = 3
+
+
+def _tokenize_bash_segments(command: str) -> list[list[str]]:
+    """使用 POSIX shlex 将复合命令按分隔符拆分为独立命令段；引号未闭合时降级切分。"""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        tokens = list(lexer)
+    except ValueError:
+        segments: list[list[str]] = []
+        for raw_seg in re.split(r"[;&|\n()]+", command):
+            parts = [part.strip("\"'") for part in raw_seg.split() if part.strip("\"'")]
+            if parts:
+                segments.append(parts)
+        return segments
+
+    segments = []
+    current: list[str] = []
+    for token in tokens:
+        if token in _SEGMENT_SEPARATORS or (len(token) >= 2 and all(ch in ";|&()" for ch in token)):
+            if current:
+                segments.append(current)
+                current = []
+            continue
+        current.append(token)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _strip_command_wrappers(tokens: list[str]) -> list[str]:
+    """剥离前导环境变量赋值与 `sudo`/`env`/`command` 等包装器，定位真实子命令。"""
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        token = tokens[idx]
+        if _ENV_ASSIGN_TOKEN_RE.match(token):
+            idx += 1
+            continue
+        base = token.rsplit("/", 1)[-1].lower()
+        if base not in _WRAPPER_CMD_NAMES:
+            break
+        idx += 1
+        opts_with_arg = _WRAPPERS_WITH_OPT_ARG.get(base, frozenset())
+        while idx < total:
+            arg = tokens[idx]
+            if arg == "--":
+                idx += 1
+                break
+            if base == "env" and _ENV_ASSIGN_TOKEN_RE.match(arg):
+                idx += 1
+                continue
+            if arg.startswith("-") and len(arg) > 1:
+                idx += 1
+                if arg in opts_with_arg and idx < total:
+                    idx += 1
+                continue
+            break
+    return tokens[idx:]
+
+
+def _normalize_rm_target(target: str) -> str:
+    """归一化 `rm` 目标路径（压缩连续斜杠，便于识别 `///`、`//*` 等变体）。"""
+    cleaned = target.strip()
+    if cleaned.startswith("/"):
+        collapsed = re.sub(r"/+", "/", cleaned)
+        return collapsed
+    return cleaned
+
+
+def _is_destructive_rm(args: list[str]) -> bool:
+    """识别带拆分/长参数或引号的灾难性 `rm` 命令（如 `rm -r -f /`、`rm --recursive --force /*`）。"""
+    has_recursive = False
+    has_no_preserve_root = False
+    parsing_flags = True
+    targets: list[str] = []
+
+    for arg in args:
+        if parsing_flags and arg == "--":
+            parsing_flags = False
+            continue
+        if parsing_flags and arg.startswith("--"):
+            if arg == "--recursive":
+                has_recursive = True
+            elif arg == "--no-preserve-root":
+                has_no_preserve_root = True
+            continue
+        if parsing_flags and arg.startswith("-") and len(arg) > 1:
+            flags = arg[1:]
+            if "r" in flags or "R" in flags:
+                has_recursive = True
+            continue
+        targets.append(arg)
+
+    if not (has_recursive or has_no_preserve_root):
+        return False
+
+    for target in targets:
+        normalized = _normalize_rm_target(target)
+        if normalized in _CATASTROPHIC_RM_TARGETS:
+            return True
+    return False
+
+
+def _extract_flag_script_arg(args: list[str], flag_char: str) -> str | None:
+    """提取 `-c <script>` / `-lc <script>` 等选项后紧跟的脚本字符串参数。"""
+    for idx, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg == f"-{flag_char}" or (
+            arg.startswith("-") and not arg.startswith("--") and arg.endswith(flag_char)
+        ):
+            if idx + 1 < len(args):
+                return args[idx + 1]
+            return None
+    return None
+
+
+def _detect_destructive_python_code(code: str, *, depth: int) -> str | None:
+    """通过 AST 静态检查 `python -c` 中明显的灾难性删除或壳命令间接调用。"""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func_name: str | None = None
+        if isinstance(node.func, ast.Attribute):
+            func_name = node.func.attr
+        elif isinstance(node.func, ast.Name):
+            func_name = node.func.id
+
+        if func_name == "rmtree":
+            path_node: ast.expr | None = node.args[0] if node.args else None
+            if path_node is None:
+                for kw in node.keywords:
+                    if kw.arg == "path":
+                        path_node = kw.value
+                        break
+            target_str: str | None = None
+            if isinstance(path_node, ast.Constant) and isinstance(path_node.value, str):
+                target_str = path_node.value
+            elif (
+                isinstance(path_node, ast.Call)
+                and path_node.args
+                and isinstance(path_node.args[0], ast.Constant)
+                and isinstance(path_node.args[0].value, str)
+            ):
+                target_str = path_node.args[0].value
+            if (
+                target_str is not None
+                and _normalize_rm_target(target_str) in _CATASTROPHIC_RM_TARGETS
+            ):
+                return "destructive python shutil.rmtree on root path"
+
+        if (
+            func_name in {"system", "popen", "run", "call", "check_call", "check_output", "Popen"}
+            and node.args
+        ):
+            first_arg = node.args[0]
+            if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                nested = _detect_destructive_bash(first_arg.value, depth=depth + 1)
+                if nested is not None:
+                    return f"destructive python command indirection ({nested})"
+            elif isinstance(first_arg, (ast.List, ast.Tuple)) and all(
+                isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                for elt in first_arg.elts
+            ):
+                cmd_parts = [
+                    str(elt.value)
+                    for elt in first_arg.elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                ]
+                if cmd_parts:
+                    nested = _detect_destructive_bash(shlex.join(cmd_parts), depth=depth + 1)
+                    if nested is not None:
+                        return f"destructive python subprocess indirection ({nested})"
+    return None
+
+
+def _detect_destructive_bash(command: str, *, depth: int = 0) -> str | None:
+    """基于词法拆分与参数归一化的高危 Bash 命令检测（纵深防御，非 OS 沙箱）。"""
+    if depth > _MAX_INDIRECTION_DEPTH or not command.strip():
+        return None
+
+    if _FORK_BOMB_RE.search(command):
+        return "fork bomb pattern"
+
+    for sub_match in _COMMAND_SUB_RE.finditer(command):
+        inner_sub = sub_match.group(1) or sub_match.group(2)
+        if inner_sub:
+            nested = _detect_destructive_bash(inner_sub, depth=depth + 1)
+            if nested is not None:
+                return f"command substitution ({nested})"
+
+    for segment in _tokenize_bash_segments(command):
+        effective = _strip_command_wrappers(segment)
+        if not effective:
+            continue
+        cmd = effective[0].rsplit("/", 1)[-1].lower()
+        args = effective[1:]
+
+        if cmd == "rm" and _is_destructive_rm(args):
+            return "destructive rm targeting root"
+
+        if cmd == "mkfs" or cmd.startswith("mkfs."):
+            return "filesystem format (mkfs)"
+
+        if cmd == "dd" and any(arg.lower().startswith(("if=", "of=")) for arg in args):
+            return "raw block/file copy (dd)"
+
+        if cmd in _POWER_CMD_NAMES:
+            return f"system power command ({cmd})"
+
+        if cmd in {"init", "telinit"}:
+            positional = [arg for arg in args if not arg.startswith("-")]
+            if positional and positional[0] in {"0", "6"}:
+                return f"system runlevel change ({cmd} {positional[0]})"
+
+        if cmd == "systemctl":
+            positional = [arg.lower() for arg in args if not arg.startswith("-")]
+            if positional and positional[0] in _SYSTEMCTL_POWER_ACTIONS:
+                return f"systemctl {positional[0]}"
+
+        if cmd in _SHELL_CMD_NAMES:
+            inner_cmd = _extract_flag_script_arg(args, "c")
+            if inner_cmd is not None:
+                nested = _detect_destructive_bash(inner_cmd, depth=depth + 1)
+                if nested is not None:
+                    return f"shell indirection ({nested})"
+
+        if cmd == "eval" and args:
+            nested = _detect_destructive_bash(" ".join(args), depth=depth + 1)
+            if nested is not None:
+                return f"eval indirection ({nested})"
+
+        if _PYTHON_CMD_RE.match(cmd):
+            py_code = _extract_flag_script_arg(args, "c")
+            if py_code is not None:
+                nested_py = _detect_destructive_python_code(py_code, depth=depth)
+                if nested_py is not None:
+                    return nested_py
+
+    return None
 
 
 def _truncate(text: str, max_chars: int) -> str:
@@ -176,7 +455,7 @@ class HookRegistry:
         return PreToolDecision.permit()
 
     def run_post_tool(self, context: PostToolContext) -> str:
-        """按顺序链式执行 PostToolHook，将上一跳输出传递给下一跳检查器。"""
+        """按顺序链式执行 PostToolHook；单个 Hook 异常时隔离错误并继续后续 Hook，避免中断工具循环。"""
         current_output = context.output
         for hook in self._post_tool:
             current_context = PostToolContext(
@@ -184,7 +463,12 @@ class HookRegistry:
                 output=current_output,
                 is_error=context.is_error,
             )
-            decision = hook(current_context)
+            try:
+                decision = hook(current_context)
+            except Exception as exc:
+                error_note = f"[post-tool hook error: {exc}]"
+                current_output = f"{current_output}\n{error_note}" if current_output else error_note
+                continue
             if decision is not None and decision.output is not None:
                 current_output = decision.output
         return current_output
@@ -206,13 +490,20 @@ class HookRegistry:
 
 @dataclass(slots=True)
 class PermissionPreToolHook:
-    """基于黑白名单、高危命令拦截与可选确认回调的权限检查 PreHook。"""
+    """基于黑白名单、高危命令拦截与可选确认回调的权限检查 PreHook。
+
+    注意：本类属于应用层纵深防御（defense-in-depth）机制，结合正则黑名单与
+    词法/参数归一化高危 Bash 检测，**并非完整的 OS 或容器安全沙箱**。面对不可信
+    输入或高风险任务时，请配合操作系统/容器级隔离及 `require_confirmation_tools={"bash"}`
+    人工确认机制共同使用。
+    """
 
     allowed_tools: frozenset[str] | None = None
     denied_tools: frozenset[str] = frozenset()
     blocked_bash_patterns: tuple[str, ...] = DEFAULT_BLOCKED_BASH_PATTERNS
     require_confirmation_tools: frozenset[str] = frozenset()
     confirm_callback: Callable[[ToolCall], bool] | None = None
+    enable_destructive_bash_guard: bool = True
     _compiled_bash_patterns: tuple[re.Pattern[str], ...] = field(default=(), init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -236,6 +527,13 @@ class PermissionPreToolHook:
                     if pattern.search(command):
                         return PreToolDecision.deny(
                             "Permission denied: bash command matched blocked safety pattern."
+                        )
+                if self.enable_destructive_bash_guard:
+                    destructive_reason = _detect_destructive_bash(command)
+                    if destructive_reason is not None:
+                        return PreToolDecision.deny(
+                            "Permission denied: bash command matched blocked safety pattern "
+                            f"({destructive_reason})."
                         )
 
         if call.name in self.require_confirmation_tools:

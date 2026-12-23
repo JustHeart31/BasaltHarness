@@ -776,3 +776,160 @@ def test_cli_interactive_memory_commands_and_no_memory_flag(
     assert code_run == 0
     assert capsys.readouterr().out == "no mem\n"
     assert "memory_save" not in disabled_model.tool_names[0]
+
+
+def test_markdown_store_blocks_symlink_escapes_and_handles_symlink_ext_dir_delete(
+    tmp_path: Path,
+) -> None:
+    """验证 P0-5：L2/L3 严格阻断符号链接越界读写删，且删除符号链接 L3 目录不会触发 OSError。"""
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("TOP_SECRET_OUTSIDE\n", encoding="utf-8")
+    outside_target = tmp_path / "outside_target.txt"
+    outside_target.write_text("ORIGINAL", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_dir_file = outside_dir / "keep.txt"
+    outside_dir_file.write_text("KEEP_ME", encoding="utf-8")
+
+    ws_dir = tmp_path / "ws_mem"
+    store = MarkdownMemoryStore(user_dir=tmp_path / "user_mem", workspace_dir=ws_dir)
+    ws_dir.mkdir(parents=True)
+
+    # 1. L2 符号链接逃逸：索引跳过、get 返回 None、save/delete 拒绝且不改动外部文件
+    (ws_dir / "l2-escape.md").symlink_to(outside_secret)
+    assert [m.id for m in store.list_metas(scope="workspace")] == []
+    assert store.get("l2-escape", scope="workspace") is None
+    with pytest.raises(ValueError, match=r"symlink|outside"):
+        store.save(
+            MemoryRecord(
+                id="l2-escape",
+                title="Try overwrite",
+                kind="fact",
+                scope="workspace",
+                content="PWNED",
+            )
+        )
+    assert outside_secret.read_text(encoding="utf-8") == "TOP_SECRET_OUTSIDE\n"
+    with pytest.raises(ValueError, match="outside"):
+        store.delete("l2-escape", scope="workspace")
+    assert outside_secret.exists()
+
+    # 2. L3 扩展文件符号链接逃逸：list/read 忽略，save_extension/save/delete_extension 拒绝
+    store.save(MemoryRecord(id="m1", title="M1", kind="fact", scope="workspace", content="body"))
+    ext_dir = ws_dir / "m1"
+    ext_dir.mkdir()
+    (ext_dir / "escape.txt").symlink_to(outside_secret)
+    (ext_dir / "overwrite.txt").symlink_to(outside_target)
+    (ext_dir / "safe.txt").write_text("SAFE_EXT", encoding="utf-8")
+
+    assert store.list_extensions("m1", scope="workspace") == ("safe.txt",)
+    assert store.read_extension("m1", "escape.txt", scope="workspace") is None
+    assert store.read_extension("m1", "safe.txt", scope="workspace") == "SAFE_EXT"
+
+    with pytest.raises(ValueError, match=r"symlink|outside"):
+        store.save_extension("m1", "overwrite.txt", "PWNED", scope="workspace")
+    assert outside_target.read_text(encoding="utf-8") == "ORIGINAL"
+
+    with pytest.raises(ValueError, match=r"symlink|outside"):
+        store.save(
+            MemoryRecord(id="m1", title="M1", kind="fact", scope="workspace", content="body2"),
+            extensions={"overwrite.txt": "PWNED"},
+        )
+    assert outside_target.read_text(encoding="utf-8") == "ORIGINAL"
+
+    with pytest.raises(ValueError, match="outside"):
+        store.delete_extension("m1", "escape.txt", scope="workspace")
+    assert outside_secret.exists()
+
+    # 3. L3 扩展目录本身为外部符号链接：list/read/save_extension/delete_extension 阻断，delete() 仅 unlink 符号链接不崩溃
+    store.save(MemoryRecord(id="m2", title="M2", kind="fact", scope="workspace", content="body"))
+    (ws_dir / "m2").symlink_to(outside_dir)
+
+    assert store.list_extensions("m2", scope="workspace") == ()
+    assert store.read_extension("m2", "keep.txt", scope="workspace") is None
+    with pytest.raises(ValueError, match=r"symlink|outside"):
+        store.save_extension("m2", "new.txt", "PWNED", scope="workspace")
+    with pytest.raises(ValueError, match=r"symlink|outside"):
+        store.delete_extension("m2", "keep.txt", scope="workspace")
+    assert outside_dir_file.read_text(encoding="utf-8") == "KEEP_ME"
+
+    assert store.delete("m2", scope="workspace") is True
+    assert not (ws_dir / "m2").exists()
+    assert not (ws_dir / "m2").is_symlink()
+    assert outside_dir.is_dir()
+    assert outside_dir_file.read_text(encoding="utf-8") == "KEEP_ME"
+
+
+def test_secret_detection_broad_patterns_tags_keywords_and_no_false_positives(
+    tmp_path: Path,
+) -> None:
+    """验证 P0-6：扩展密钥规则、tags/keywords 拦截及常见代码/文档零误报。"""
+    detected_samples = (
+        "DEEPSEEK_API_KEY=ds-abcdef1234567890",
+        "ANTHROPIC_API_KEY=ant-key-1234567890",
+        "GITHUB_ACCESS_TOKEN=tok_1234567890abcdef",
+        "DB_PASSWORD=super_secret_pw_99",
+        '{"api_key": "my-secret-value-12345"}',
+        'api_key: "my-secret-value-12345"',
+        "secret_key: my-yaml-secret-value-123",
+        "github_pat_11ABCDEF0123456789_xyz",
+        "glpat-abcdefghijklmnopqrst",
+        "xoxb-1234567890-abcdef123456",
+        "xoxp-1234567890-abcdef123456",
+        "AIzaSyD1234567890abcdefghijklmno",
+        "ASIAIOSFODNN7EXAMPLE",
+        "Authorization: Basic dXNlcjpwYXNz",
+        "Basic dXNlcjpwYXNz",
+        "Basic YWRtaW46c2VjcmV0MTIz",
+        "postgres://user:pass@localhost:5432/appdb",
+        "postgresql://admin:s3cr3t@db.internal:5432/prod",
+        "redis://:mysecretpass@127.0.0.1:6379/0",
+        "mongodb+srv://user:pass123@cluster0.example.net/mydb",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nmQENBF...",
+    )
+    for sample in detected_samples:
+        assert contains_secret(sample) is True, f"Expected secret to be detected: {sample}"
+
+    benign_samples = (
+        "def connect(api_key: Optional[str] = None, password: str = ''):",
+        'api_key = os.environ.get("OPENAI_API_KEY")',
+        "api_key = self.api_key",
+        "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY=<your-api-key>",
+        "Basic authentication flow and Basic ContextManager usage",
+        "Basic Architecture overview",
+        "postgres://localhost:5432/appdb",
+        "Set api_key: always load credentials from environment variables",
+        "api_key: redacted",
+    )
+    for sample in benign_samples:
+        assert contains_secret(sample) is False, f"Unexpected false positive: {sample}"
+
+    ws_dir = tmp_path / "ws_mem"
+    store = MarkdownMemoryStore(user_dir=tmp_path / "user_mem", workspace_dir=ws_dir)
+
+    with pytest.raises(ValueError, match="secrets"):
+        store.save(
+            MemoryRecord(
+                id="tag-secret",
+                title="Normal title",
+                kind="fact",
+                scope="workspace",
+                content="Normal content.",
+                tags=("sk-1234567890abcdef1234567890",),
+            )
+        )
+    assert not ws_dir.exists()
+
+    with pytest.raises(ValueError, match="secrets"):
+        store.save(
+            MemoryRecord(
+                id="kw-secret",
+                title="Normal title",
+                kind="fact",
+                scope="workspace",
+                content="Normal content.",
+                keywords=("github_pat_11ABCDEF0123456789_xyz",),
+            )
+        )
+    assert not ws_dir.exists()

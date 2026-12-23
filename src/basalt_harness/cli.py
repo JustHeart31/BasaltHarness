@@ -210,7 +210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_tool_output_chars=compactor_tool_ceiling,
             )
         tool_handler = create_default_tool_handler(
-            workspace=args.cwd,
+            workspace=workspace,
             hooks=hooks,
             todo_store=todo_store,
             skill_loader=active_skill_loader,

@@ -1,5 +1,6 @@
 """长期记忆核心数据结构、三层渐进协议、Markdown/_index.json 存储与检索实现。"""
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -112,15 +113,88 @@ _SNAKE_IDENT_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b")
 
 # 明显凭据与密钥检测规则（防止敏感信息写入长期记忆文件或扩展附件）
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # OpenAI / Anthropic / DeepSeek 等 sk- 密钥
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
+    # GitHub 经典与细粒度 PAT
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}"),
+    # GitLab PAT
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}"),
+    # Slack Token
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
+    # Google API Key
+    re.compile(r"\bAIzaSy[A-Za-z0-9_-]{20,}"),
+    # AWS 永久与临时（STS）Access Key ID
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    # PEM 与 PGP 私钥块头
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"),
+    # HTTP Bearer / Authorization Basic 凭据头
     re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=]{20,}", re.IGNORECASE),
     re.compile(
-        r"\b(?:OPENAI_API_KEY|API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY)\s*=\s*['\"]?[^\s'\"]{6,}",
+        r"\bAuthorization\s*[:=]\s*['\"]?Basic\s+[A-Za-z0-9+/]{8,}={0,2}(?=$|[\s\"'`),;])",
         re.IGNORECASE,
     ),
+    # 含内嵌账号密码的数据库 / 消息队列连接串
+    re.compile(
+        r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|cockroachdb)"
+        r"://[^/\s:@\"']*:[^/\s@\"']+@[^\s\"']+",
+        re.IGNORECASE,
+    ),
+)
+
+_BASIC_AUTH_STANDALONE_RE = re.compile(
+    r"\bBasic\s+(?P<token>[A-Za-z0-9+/]{8,}={0,2})(?=$|[\s\"'`),;])"
+)
+_SECRET_KEY_NAME = (
+    r"[A-Za-z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|"
+    r"API_TOKEN|PRIVATE_KEY|CLIENT_SECRET|PASSWORD|PASSWD)"
+)
+_SECRET_ASSIGNMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # 环境变量与等号赋值（支持任意前缀，如 DEEPSEEK_API_KEY=... / ANTHROPIC_API_KEY=...）
+    re.compile(
+        rf"(?<![A-Za-z0-9_])['\"]?{_SECRET_KEY_NAME}['\"]?\s*=\s*"
+        r"(?:(?P<q>['\"])(?P<qval>[^\n\r'\"`]{6,})(?P=q)|(?P<uval>[^\s'\"`,;}\]]{6,}))",
+        re.IGNORECASE,
+    ),
+    # JSON 键值赋值（"api_key": "..."）
+    re.compile(
+        rf"(?P<kq>['\"]){_SECRET_KEY_NAME}(?P=kq)\s*:\s*"
+        r"(?P<vq>['\"])(?P<qval>[^\n\r'\"`]{6,})(?P=vq)",
+        re.IGNORECASE,
+    ),
+    # YAML 键值赋值（行首或流式对象内，避免误伤 Python 类型注解或普通叙述文本）
+    re.compile(
+        rf"(?:^|[\n\r{{,]\s*){_SECRET_KEY_NAME}\s*:\s*"
+        r"(?:(?P<q>['\"])(?P<qval>[^\n\r'\"`]{6,})(?P=q)|"
+        r"(?P<uval>[^\s'\"`,;}\]#]{6,})(?=\s*(?:#|$|[,}\r\n])))",
+        re.IGNORECASE,
+    ),
+)
+_NON_SECRET_PLACEHOLDER_WORDS: frozenset[str] = frozenset(
+    {
+        "none",
+        "null",
+        "true",
+        "false",
+        "string",
+        "boolean",
+        "number",
+        "integer",
+        "object",
+        "bytes",
+        "optional",
+        "required",
+        "default",
+        "empty",
+        "unset",
+        "redacted",
+        "masked",
+        "hidden",
+    }
+)
+_CODE_ATTR_REF_RE = re.compile(
+    r"^(?:os|sys|self|cls|env|environ|config|settings|args|kwargs)\.[A-Za-z0-9_.]+$",
+    re.IGNORECASE,
 )
 
 
@@ -344,11 +418,57 @@ def slugify_memory_id(title: str) -> str:
     return f"mem-{short_hash}"
 
 
+def _is_basic_auth_token(token: str) -> bool:
+    """判断独立 `Basic <token>` 是否像 Base64 Basic 凭据（避免误伤普通英文短语）。"""
+    # 含 Base64 符号/填充或数字且长度足够时视为凭据
+    if len(token) >= 12 and (
+        token.endswith("=") or any(ch.isdigit() or ch in "+/" for ch in token)
+    ):
+        return True
+    # 若可严格解码为含冒号的可见 ASCII 文本（典型 user:pass），必为 Basic 凭据
+    if len(token) % 4 != 0:
+        return False
+    try:
+        decoded = base64.b64decode(token, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return ":" in decoded and all(32 <= ord(ch) <= 126 for ch in decoded)
+
+
+def _is_non_secret_placeholder(value: str, *, quoted: bool) -> bool:
+    """过滤明显占位符、环境变量引用或代码/类型注解表达式，降低误报。"""
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    if cleaned[0] in {"$", "<", "{"}:
+        return True
+    if cleaned.lower() in _NON_SECRET_PLACEHOLDER_WORDS:
+        return True
+    return not quoted and (
+        "(" in cleaned or "[" in cleaned or bool(_CODE_ATTR_REF_RE.match(cleaned))
+    )
+
+
 def contains_secret(text: str) -> bool:
-    """检测文本中是否包含明显的 API Key、令牌或私钥内容。"""
+    """检测文本中是否包含明显的 API Key、令牌、凭据赋值、连接串或私钥内容。"""
     if not text:
         return False
-    return any(pattern.search(text) for pattern in _SECRET_PATTERNS)
+    if any(pattern.search(text) for pattern in _SECRET_PATTERNS):
+        return True
+    for basic_match in _BASIC_AUTH_STANDALONE_RE.finditer(text):
+        if _is_basic_auth_token(basic_match.group("token")):
+            return True
+    for assign_pattern in _SECRET_ASSIGNMENT_PATTERNS:
+        for match in assign_pattern.finditer(text):
+            qval = match.groupdict().get("qval")
+            if qval is not None:
+                if not _is_non_secret_placeholder(qval, quoted=True):
+                    return True
+                continue
+            uval = match.groupdict().get("uval")
+            if uval is not None and not _is_non_secret_placeholder(uval, quoted=False):
+                return True
+    return False
 
 
 def derive_summary(content: str, *, max_chars: int = 140) -> str:
@@ -639,15 +759,31 @@ def _read_record_from_file(file_path: Path, *, default_scope: MemoryScope) -> Me
     )
 
 
-def _scan_extensions_dir(ext_dir: Path) -> tuple[str, ...]:
-    """扫描单条记忆对应的 L3 扩展目录，仅返回有序的非隐藏普通文件名列表。"""
-    if not ext_dir.is_dir():
+def _is_within_directory(path: Path, root: Path) -> bool:
+    """校验路径解析后是否仍位于指定根目录内，防止符号链接越界读写。"""
+    try:
+        resolved_root = root.resolve()
+        resolved_path = path.resolve()
+    except OSError:
+        return False
+    return resolved_path.is_relative_to(resolved_root)
+
+
+def _scan_extensions_dir(ext_dir: Path, *, root_dir: Path | None = None) -> tuple[str, ...]:
+    """扫描单条记忆对应的 L3 扩展目录，仅返回根目录内有序的非隐藏普通文件名列表。"""
+    base_root = root_dir if root_dir is not None else ext_dir.parent
+    if ext_dir.is_symlink() or not ext_dir.is_dir() or not _is_within_directory(ext_dir, base_root):
         return ()
     names: list[str] = []
     try:
         with os.scandir(ext_dir) as entries:
             for entry in entries:
                 if entry.name.startswith("."):
+                    continue
+                entry_path = Path(entry.path)
+                if not _is_within_directory(entry_path, base_root) or not _is_within_directory(
+                    entry_path, ext_dir
+                ):
                     continue
                 try:
                     if entry.is_file():
@@ -808,7 +944,11 @@ class MarkdownMemoryStore:
 
         loaded: dict[str, tuple[tuple[int, int], MemoryMeta]] = {}
         index_path = directory / _INDEX_FILENAME
-        if index_path.is_file():
+        if (
+            index_path.is_file()
+            and not index_path.is_symlink()
+            and _is_within_directory(index_path, directory)
+        ):
             try:
                 raw_data = json.loads(index_path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -825,6 +965,8 @@ class MarkdownMemoryStore:
                     if not isinstance(stem, str) or not stem.strip():
                         continue
                     stem_clean = stem.strip()
+                    if "/" in stem_clean or "\\" in stem_clean or ".." in stem_clean:
+                        continue
                     parsed = _index_entry_to_meta(
                         entry,
                         default_scope=scope,
@@ -853,6 +995,8 @@ class MarkdownMemoryStore:
             entries.append(entry)
         payload = {"version": _INDEX_VERSION, "entries": entries}
         index_path = directory / _INDEX_FILENAME
+        if index_path.is_symlink() or not _is_within_directory(index_path, directory):
+            return
         with contextlib.suppress(OSError):
             index_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
@@ -908,7 +1052,8 @@ class MarkdownMemoryStore:
             directory = self._scope_dir(current_scope)
             if directory is None:
                 continue
-            if (directory / f"{validated_id}.md").is_file():
+            file_path = directory / f"{validated_id}.md"
+            if file_path.is_file() and _is_within_directory(file_path, directory):
                 return (current_scope, directory)
         return None
 
@@ -946,6 +1091,9 @@ class MarkdownMemoryStore:
                             or name.lower() == "readme.md"
                         ):
                             continue
+                        entry_path = Path(entry.path)
+                        if not _is_within_directory(entry_path, directory):
+                            continue
                         try:
                             if not entry.is_file():
                                 continue
@@ -954,9 +1102,9 @@ class MarkdownMemoryStore:
                             continue
 
                         stem = Path(name).stem
-                        resolved = Path(entry.path).resolve()
+                        resolved = entry_path.resolve()
                         stamp = (stat_result.st_mtime_ns, stat_result.st_size)
-                        ext_names = _scan_extensions_dir(directory / stem)
+                        ext_names = _scan_extensions_dir(directory / stem, root_dir=directory)
 
                         cached = index_map.get(stem)
                         if (
@@ -1042,16 +1190,17 @@ class MarkdownMemoryStore:
             if directory is None:
                 continue
             file_path = directory / f"{validated_id}.md"
-            if file_path.is_file():
+            if file_path.is_file() and _is_within_directory(file_path, directory):
                 record = self._load_cached_record(file_path, default_scope=current_scope)
                 if record is not None:
-                    ext_names = _scan_extensions_dir(directory / validated_id)
+                    ext_names = _scan_extensions_dir(directory / validated_id, root_dir=directory)
                     merged_keywords = _merge_keywords(
                         record.keywords, extract_keywords(record.content)
                     )
                     return replace(record, keywords=merged_keywords, extensions=ext_names)
             else:
-                self._file_cache.pop(file_path.resolve(), None)
+                with contextlib.suppress(OSError):
+                    self._file_cache.pop(file_path.resolve(), None)
         return None
 
     def save(
@@ -1074,7 +1223,11 @@ class MarkdownMemoryStore:
         summary = " ".join(record.summary.splitlines()).strip() or derive_summary(content)
 
         if self._reject_secrets and (
-            contains_secret(title) or contains_secret(summary) or contains_secret(content)
+            contains_secret(title)
+            or contains_secret(summary)
+            or contains_secret(content)
+            or any(contains_secret(tag) for tag in record.tags)
+            or any(contains_secret(kw) for kw in record.keywords)
         ):
             raise ValueError("Refusing to save memory containing potential secrets or API keys.")
 
@@ -1102,8 +1255,30 @@ class MarkdownMemoryStore:
                 seen_tags.add(tag.lower())
                 normalized_tags.append(tag)
 
-        directory.mkdir(parents=True, exist_ok=True)
         file_path = directory / f"{validated_id}.md"
+        if file_path.is_symlink() or not _is_within_directory(file_path, directory):
+            raise ValueError(
+                f"Refusing to write memory '{validated_id}' via symlink or outside memory directory."
+            )
+
+        ext_dir = directory / validated_id
+        if validated_extensions:
+            if ext_dir.is_symlink() or not _is_within_directory(ext_dir, directory):
+                raise ValueError(
+                    f"Refusing to write extensions for '{validated_id}' via symlink or outside memory directory."
+                )
+            for ext_name in validated_extensions:
+                ext_path = ext_dir / ext_name
+                if (
+                    ext_path.is_symlink()
+                    or not _is_within_directory(ext_path, directory)
+                    or not _is_within_directory(ext_path, ext_dir)
+                ):
+                    raise ValueError(
+                        f"Refusing to write extension '{ext_name}' via symlink or outside memory directory."
+                    )
+
+        directory.mkdir(parents=True, exist_ok=True)
         resolved_path = file_path.resolve()
         now = _utc_now_iso()
         created_at = record.created_at.strip() or now
@@ -1113,12 +1288,11 @@ class MarkdownMemoryStore:
                 created_at = existing.created_at
 
         if validated_extensions:
-            ext_dir = directory / validated_id
             ext_dir.mkdir(parents=True, exist_ok=True)
             for ext_name, ext_body in validated_extensions.items():
                 (ext_dir / ext_name).write_text(ext_body, encoding="utf-8")
 
-        ext_names = _scan_extensions_dir(directory / validated_id)
+        ext_names = _scan_extensions_dir(ext_dir, root_dir=directory)
         merged_keywords = _merge_keywords(record.keywords, extract_keywords(content))
 
         saved = replace(
@@ -1164,7 +1338,11 @@ class MarkdownMemoryStore:
             if directory is None:
                 continue
             file_path = directory / f"{validated_id}.md"
-            if file_path.is_file():
+            if file_path.is_symlink() and not _is_within_directory(file_path, directory):
+                raise ValueError(
+                    f"Refusing to delete memory '{validated_id}' pointing outside memory directory."
+                )
+            if file_path.is_file() and _is_within_directory(file_path, directory):
                 matches.append((current_scope, file_path))
 
         if not matches:
@@ -1178,12 +1356,15 @@ class MarkdownMemoryStore:
 
         target_scope, target_path = matches[0]
         directory = target_path.parent
+        resolved_target = target_path.resolve()
         target_path.unlink()
         ext_dir = directory / validated_id
-        if ext_dir.is_dir():
+        if ext_dir.is_symlink():
+            ext_dir.unlink()
+        elif ext_dir.is_dir() and _is_within_directory(ext_dir, directory):
             shutil.rmtree(ext_dir)
 
-        self._file_cache.pop(target_path.resolve(), None)
+        self._file_cache.pop(resolved_target, None)
         index_map = self._ensure_index_loaded(target_scope, directory)
         if index_map.pop(validated_id, None) is not None or (directory / _INDEX_FILENAME).is_file():
             self._write_index_file(directory, index_map)
@@ -1196,15 +1377,16 @@ class MarkdownMemoryStore:
         memory_id: str,
     ) -> None:
         """L3 扩展目录变动后同步刷新 `_index.json` 与内存缓存中的扩展清单。"""
-        file_path = (directory / f"{memory_id}.md").resolve()
-        if not file_path.is_file():
+        raw_file_path = directory / f"{memory_id}.md"
+        if not raw_file_path.is_file() or not _is_within_directory(raw_file_path, directory):
             return
+        file_path = raw_file_path.resolve()
         try:
             st = file_path.stat()
         except OSError:
             return
         stamp = (st.st_mtime_ns, st.st_size)
-        ext_names = _scan_extensions_dir(directory / memory_id)
+        ext_names = _scan_extensions_dir(directory / memory_id, root_dir=directory)
 
         cached_file = self._file_cache.get(file_path)
         if cached_file is not None and cached_file[0] == stamp:
@@ -1240,7 +1422,7 @@ class MarkdownMemoryStore:
         if location is None:
             return ()
         _, directory = location
-        return _scan_extensions_dir(directory / validate_memory_id(memory_id))
+        return _scan_extensions_dir(directory / validate_memory_id(memory_id), root_dir=directory)
 
     def read_extension(
         self,
@@ -1249,15 +1431,26 @@ class MarkdownMemoryStore:
         *,
         scope: MemoryScope | None = None,
     ) -> str | None:
-        """按需读取指定记忆的单个 L3 扩展文件内容。"""
+        """按需读取指定记忆的单个 L3 扩展文件内容（禁止符号链接越界读取）。"""
         validated_id = validate_memory_id(memory_id)
         validated_ext = validate_extension_name(extension_name)
         location = self._resolve_memory_location(validated_id, scope=scope)
         if location is None:
             return None
         _, directory = location
-        ext_path = directory / validated_id / validated_ext
-        if not ext_path.is_file():
+        ext_dir = directory / validated_id
+        if (
+            ext_dir.is_symlink()
+            or not ext_dir.is_dir()
+            or not _is_within_directory(ext_dir, directory)
+        ):
+            return None
+        ext_path = ext_dir / validated_ext
+        if (
+            not _is_within_directory(ext_path, directory)
+            or not _is_within_directory(ext_path, ext_dir)
+            or not ext_path.is_file()
+        ):
             return None
         try:
             return ext_path.read_text(encoding="utf-8")
@@ -1272,7 +1465,7 @@ class MarkdownMemoryStore:
         *,
         scope: MemoryScope | None = None,
     ) -> Path:
-        """向已有记忆写入或覆盖单个 L3 扩展文件，并刷新 `_index.json`。"""
+        """向已有记忆写入或覆盖单个 L3 扩展文件，并刷新 `_index.json`（禁止符号链接越界写入）。"""
         validated_id = validate_memory_id(memory_id)
         validated_ext = validate_extension_name(extension_name)
         if self._reject_secrets and contains_secret(content):
@@ -1284,8 +1477,20 @@ class MarkdownMemoryStore:
             raise ValueError(f"Memory '{validated_id}' not found.")
         found_scope, directory = location
         ext_dir = directory / validated_id
-        ext_dir.mkdir(parents=True, exist_ok=True)
+        if ext_dir.is_symlink() or not _is_within_directory(ext_dir, directory):
+            raise ValueError(
+                f"Refusing to write extension for '{validated_id}' via symlink or outside memory directory."
+            )
         ext_path = ext_dir / validated_ext
+        if (
+            ext_path.is_symlink()
+            or not _is_within_directory(ext_path, directory)
+            or not _is_within_directory(ext_path, ext_dir)
+        ):
+            raise ValueError(
+                f"Refusing to write extension '{validated_ext}' via symlink or outside memory directory."
+            )
+        ext_dir.mkdir(parents=True, exist_ok=True)
         ext_path.write_text(content, encoding="utf-8")
         self._refresh_index_extensions(found_scope, directory, validated_id)
         return ext_path.resolve()
@@ -1305,8 +1510,18 @@ class MarkdownMemoryStore:
             return False
         found_scope, directory = location
         ext_dir = directory / validated_id
+        if ext_dir.is_symlink() or not _is_within_directory(ext_dir, directory):
+            raise ValueError(
+                f"Refusing to delete extension for '{validated_id}' in symlinked or escaping directory."
+            )
+        if not ext_dir.is_dir():
+            return False
         ext_path = ext_dir / validated_ext
-        if not ext_path.is_file():
+        if ext_path.is_symlink() and not _is_within_directory(ext_path, ext_dir):
+            raise ValueError(
+                f"Refusing to delete extension '{validated_ext}' pointing outside extension directory."
+            )
+        if not _is_within_directory(ext_path, directory) or not ext_path.is_file():
             return False
         ext_path.unlink()
         if ext_dir.is_dir():

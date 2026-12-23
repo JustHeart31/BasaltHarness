@@ -1,5 +1,6 @@
 """BasaltAgent 主循环的离线单元测试。"""
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -17,9 +18,11 @@ from basalt_harness import (
     HookRegistry,
     ModelCallCompletedEvent,
     ModelCallStartedEvent,
+    ModelError,
     ModelResponse,
     OutputFormatPostToolHook,
     PermissionPreToolHook,
+    PostToolContext,
     RunCompletedEvent,
     RunStartedEvent,
     SkillLoader,
@@ -803,3 +806,257 @@ def test_agent_loop_preserves_pinned_constraints_through_history_compaction(
     assert "NEVER_EDIT_PUBLIC_SIGNATURE" in compacted_msg
     assert "earlier rule: keep offline tests" in compacted_msg
     assert "## Current User Request\nfinish refactor" in compacted_msg
+
+
+def test_run_rolls_back_dangling_user_message_on_model_failure_and_interrupt() -> None:
+    """首步 model.generate() 抛出 ModelError 或 KeyboardInterrupt 时应回滚悬空 user 消息。"""
+    outcomes: list[ModelResponse | BaseException] = [
+        ModelError("temporary network failure"),
+        ModelResponse(content="first reply"),
+        KeyboardInterrupt(),
+        ModelResponse(content="second reply"),
+    ]
+
+    class _FlakyModel:
+        def __init__(self) -> None:
+            self.calls: list[list[Message]] = []
+
+        def generate(
+            self,
+            messages: Sequence[Message],
+            tools: Sequence[ToolSchema] = (),
+        ) -> ModelResponse:
+            del tools
+            self.calls.append([dict(msg) for msg in messages])
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+    shared_messages: list[Message] = [{"role": "system", "content": "sys"}]
+    model = _FlakyModel()
+    agent = BasaltAgent(model=model, messages=shared_messages)
+
+    with pytest.raises(ModelError, match="temporary network failure"):
+        agent.run("turn 1")
+    # 共享列表对象保持原地回滚，不留悬空 user
+    assert agent.messages is shared_messages
+    assert [m["role"] for m in shared_messages] == ["system"]
+
+    res1 = agent.run("turn 1")
+    assert res1.content == "first reply"
+    assert [m["role"] for m in shared_messages] == ["system", "user", "assistant"]
+
+    with pytest.raises(KeyboardInterrupt):
+        agent.run("turn 2")
+    assert [m["role"] for m in shared_messages] == ["system", "user", "assistant"]
+
+    res2 = agent.run("turn 2")
+    assert res2.content == "second reply"
+    assert [m["role"] for m in shared_messages] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert [m["role"] for m in model.calls[-1]] == ["system", "user", "assistant", "user"]
+
+
+def test_run_synthesizes_tool_errors_when_interrupted_mid_tool_loop() -> None:
+    """工具循环中途遭遇 KeyboardInterrupt 时，应为所有未完成 tool_call 补齐错误消息。"""
+
+    class _InterruptingTool:
+        @property
+        def schema(self) -> ToolSchema:
+            return ToolSchema(
+                name="demo",
+                description="demo tool",
+                parameters={"type": "object", "properties": {"step": {"type": "string"}}},
+            )
+
+        def execute(self, arguments: dict[str, Any]) -> str:
+            if arguments.get("step") == "second":
+                raise KeyboardInterrupt()
+            return f"ok:{arguments.get('step')}"
+
+    model = FakeModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="c1",
+                        name="demo",
+                        arguments={"step": "first"},
+                        raw_arguments='{"step": "first"}',
+                    ),
+                    ToolCall(
+                        id="c2",
+                        name="demo",
+                        arguments={"step": "second"},
+                        raw_arguments='{"step": "second"}',
+                    ),
+                    ToolCall(
+                        id="c3",
+                        name="demo",
+                        arguments={"step": "third"},
+                        raw_arguments='{"step": "third"}',
+                    ),
+                )
+            ),
+            ModelResponse(content="recovered after interrupt"),
+        ]
+    )
+    agent = BasaltAgent(model=model, tools=[_InterruptingTool()], system_prompt=None)
+
+    with pytest.raises(KeyboardInterrupt):
+        agent.run("run three tools")
+
+    assert [m["role"] for m in agent.messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "tool",
+    ]
+    assert agent.messages[2] == {"role": "tool", "tool_call_id": "c1", "content": "ok:first"}
+    assert agent.messages[3] == {
+        "role": "tool",
+        "tool_call_id": "c2",
+        "content": "Error: tool execution interrupted.",
+    }
+    assert agent.messages[4] == {
+        "role": "tool",
+        "tool_call_id": "c3",
+        "content": "Error: tool execution interrupted.",
+    }
+
+    # 后续会话轮次仍可正常继续，不存在孤立 assistant(tool_calls)
+    follow_up = agent.run("continue")
+    assert follow_up.content == "recovered after interrupt"
+    assert [m["role"] for m in model.calls[1][0]] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "tool",
+        "user",
+    ]
+
+
+def test_run_isolates_post_tool_hook_exception_without_orphaning_tool_calls() -> None:
+    """PostToolHook 抛出异常时应被隔离并附带错误提示，不中断工具循环也不遗留孤立 tool_calls。"""
+
+    class _OkTool:
+        @property
+        def schema(self) -> ToolSchema:
+            return ToolSchema(name="ok", description="ok", parameters={"type": "object"})
+
+        def execute(self, arguments: dict[str, Any]) -> str:
+            del arguments
+            return "ok"
+
+    def crashing_post_hook(ctx: PostToolContext) -> None:
+        del ctx
+        raise RuntimeError("post hook boom")
+
+    model = FakeModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(id="c1", name="ok", arguments={}, raw_arguments="{}"),
+                    ToolCall(id="c2", name="ok", arguments={}, raw_arguments="{}"),
+                )
+            ),
+            ModelResponse(content="completed after hook error"),
+        ]
+    )
+    agent = BasaltAgent(
+        model=model,
+        tools=[_OkTool()],
+        hooks=HookRegistry(post_tool=[crashing_post_hook]),
+        system_prompt=None,
+    )
+
+    result = agent.run("trigger post hook error")
+
+    assert result.stop_reason == "completed"
+    assert result.content == "completed after hook error"
+    assert [m["role"] for m in agent.messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "assistant",
+    ]
+    assert agent.messages[2]["tool_call_id"] == "c1"
+    assert "ok" in agent.messages[2]["content"]
+    assert "[post-tool hook error: post hook boom]" in agent.messages[2]["content"]
+    assert agent.messages[3]["tool_call_id"] == "c2"
+    assert "[post-tool hook error: post hook boom]" in agent.messages[3]["content"]
+
+
+def test_run_synthesizes_tool_errors_when_tool_loop_raises_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """当工具循环中出现逃逸异常时，必须为当前及剩余 tool_call 补齐错误消息。"""
+    model = FakeModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(id="c1", name="bash", arguments={}, raw_arguments="{}"),
+                    ToolCall(id="c2", name="bash", arguments={}, raw_arguments="{}"),
+                )
+            )
+        ]
+    )
+    agent = BasaltAgent(model=model, tools=[BashTool()], system_prompt=None)
+
+    def crashing_handle(*args: Any, **kwargs: Any) -> tuple[str, bool]:
+        del args, kwargs
+        raise RuntimeError("handler boom")
+
+    monkeypatch.setattr(agent.tool_handler, "handle_with_status", crashing_handle)
+
+    with pytest.raises(RuntimeError, match="handler boom"):
+        agent.run("trigger unexpected tool loop crash")
+
+    assert [m["role"] for m in agent.messages] == ["user", "assistant", "tool", "tool"]
+    assert agent.messages[2] == {
+        "role": "tool",
+        "tool_call_id": "c1",
+        "content": "Error: tool execution interrupted.",
+    }
+    assert agent.messages[3] == {
+        "role": "tool",
+        "tool_call_id": "c2",
+        "content": "Error: tool execution interrupted.",
+    }
+
+
+def test_malformed_tool_call_replays_valid_json_arguments_in_history() -> None:
+    """畸形 JSON 参数工具调用写入历史时应序列化为合法 JSON，避免下一轮触发 HTTP 400。"""
+    model = FakeModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="bad_1",
+                        name="bash",
+                        raw_arguments='{"command": "echo hi"',
+                        parse_error="invalid JSON arguments: Expecting ',' delimiter",
+                    ),
+                )
+            ),
+            ModelResponse(content="fixed"),
+        ]
+    )
+    agent = BasaltAgent(model=model, tools=[BashTool()], system_prompt=None)
+
+    result = agent.run("run command")
+
+    assert result.content == "fixed"
+    replayed_assistant = model.calls[1][0][1]
+    replayed_args = replayed_assistant["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(replayed_args) == {"_invalid_arguments": '{"command": "echo hi"'}
+    assert "invalid JSON arguments" in model.calls[1][0][2]["content"]

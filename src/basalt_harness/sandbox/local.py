@@ -205,6 +205,16 @@ class LocalEnvironment:
                 elapsed_seconds=time.perf_counter() - started_at,
                 environment=self._name,
             )
+        except BaseException:
+            # 收到 Ctrl+C 等中断时强杀整个子进程组并回收进程，防止孤儿进程残留
+            self._terminate_process_group(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5.0)
+            raise
 
     @staticmethod
     def _terminate_process_group(proc: subprocess.Popen[str]) -> None:

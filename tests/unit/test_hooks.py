@@ -235,3 +235,122 @@ def test_tool_handler_skips_execution_on_pre_hook_deny_and_checks_agent_conflict
 
     with pytest.raises(ValueError, match="Cannot specify hooks on both"):
         BasaltAgent(model=_DummyModel(), tool_handler=handler, hooks=hooks_b)
+
+
+def test_permission_pre_tool_hook_blocks_normalized_destructive_bash_variants() -> None:
+    """验证 P0-7：词法与参数归一化高危 Bash 拦截覆盖常见绕过变体且不误杀正常命令。"""
+    hook = PermissionPreToolHook()
+
+    destructive_commands = (
+        "rm -r -f /",
+        "rm -f -r /",
+        "rm --recursive --force /",
+        "rm -rf /*",
+        'rm -rf "/"',
+        "rm -rf '/*'",
+        "rm -rf -- /",
+        "rm -rf ///",
+        "sudo rm -r -f /",
+        "FOO=1 env -i /bin/rm --recursive --force /",
+        "dd of=/dev/sda if=/dev/zero",
+        "dd of=/dev/nvme0n1 bs=4M",
+        "poweroff",
+        "halt",
+        "init 0",
+        "telinit 6",
+        "systemctl poweroff",
+        "systemctl --force reboot",
+        "f(){ f|f& };f",
+        "bomb() { bomb | bomb & }; bomb",
+        "function mybomb { mybomb|mybomb & }; mybomb",
+        'bash -c "rm -r -f /"',
+        "sh -c 'rm --recursive --force /*'",
+        'eval "rm -rf /"',
+        "echo $(rm -rf /)",
+        "python3 -c 'import os; os.system(\"rm -r -f /\")'",
+        "python3 -c 'import shutil; shutil.rmtree(\"/\")'",
+        'python3 -c \'import subprocess; subprocess.run(["rm", "-r", "-f", "/"])\'',
+    )
+    for cmd in destructive_commands:
+        dec = hook(PreToolContext(call=ToolCall(id="d", name="bash", arguments={"command": cmd})))
+        assert not dec.allow, f"Expected destructive command to be blocked: {cmd}"
+        assert dec.reason is not None
+        assert "blocked safety pattern" in dec.reason
+
+    benign_commands = (
+        "ls -la",
+        "pytest -v",
+        "git status && git diff",
+        "rm -rf ./build",
+        "rm -rf /tmp/basalt_test_dir",
+        "rm -f notes.txt",
+        "systemctl status nginx",
+        'grep -rn "poweroff" src/',
+        'bash -c "echo hello && ls"',
+        "python3 -c 'import shutil; shutil.rmtree(\"build\")'",
+        'python3 -c \'import subprocess; subprocess.run(["pytest", "-q"])\'',
+    )
+    for cmd in benign_commands:
+        dec = hook(PreToolContext(call=ToolCall(id="b", name="bash", arguments={"command": cmd})))
+        assert dec.allow, f"Unexpectedly blocked benign command: {cmd} ({dec.reason})"
+
+    # 向后兼容：允许显式关闭内置启发式守卫并保留自定义 blocked_bash_patterns
+    custom_hook = PermissionPreToolHook(
+        blocked_bash_patterns=(r"\bcurl\b",),
+        enable_destructive_bash_guard=False,
+    )
+    assert not custom_hook(
+        PreToolContext(
+            call=ToolCall(id="c1", name="bash", arguments={"command": "curl example.com"})
+        )
+    ).allow
+    assert custom_hook(
+        PreToolContext(call=ToolCall(id="c2", name="bash", arguments={"command": "poweroff"}))
+    ).allow
+
+
+def test_post_tool_hook_exception_is_isolated_and_does_not_orphan_tool_calls() -> None:
+    """验证 P0-8 Hook 侧：PostToolHook 异常不得中断工具循环或遗留孤立的 assistant(tool_calls)。"""
+
+    def crashing_post_hook(ctx: PostToolContext) -> PostToolDecision | None:
+        raise RuntimeError("post hook boom")
+
+    def append_after(ctx: PostToolContext) -> PostToolDecision:
+        return PostToolDecision(output=f"{ctx.output}|after")
+
+    registry = HookRegistry(post_tool=[crashing_post_hook, append_after])
+    result = registry.run_post_tool(
+        PostToolContext(call=ToolCall(id="1", name="echo"), output="ok", is_error=False)
+    )
+    assert result.startswith("ok\n[post-tool hook error: post hook boom]")
+    assert result.endswith("|after")
+
+    class _TwoStepModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, messages: Any, tools: Any = ()) -> ModelResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return ModelResponse(
+                    content="",
+                    tool_calls=(ToolCall(id="tc_ok", name="echo", arguments={"text": "hello"}),),
+                )
+            return ModelResponse(content="finished cleanly")
+
+    model = _TwoStepModel()
+    agent = BasaltAgent(
+        model=model,
+        tools=[_EchoTool()],
+        hooks=HookRegistry(post_tool=[crashing_post_hook]),
+    )
+    run_res = agent.run("run echo")
+    assert run_res.content == "finished cleanly"
+    assert model.calls == 2
+
+    # 确认 assistant(tool_calls) 后紧跟匹配的 tool 响应，无孤立 tool_call
+    tool_msgs = [m for m in agent.messages if m.get("role") == "tool"]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0].get("tool_call_id") == "tc_ok"
+    assert "ok:hello" in str(tool_msgs[0].get("content"))
+    assert "post hook boom" in str(tool_msgs[0].get("content"))

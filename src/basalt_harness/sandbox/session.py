@@ -224,8 +224,7 @@ class ShellSession:
         _close_stream_quietly(proc.stdin)
         _close_stream_quietly(proc.stdout)
         _close_stream_quietly(proc.stderr)
-        if proc.poll() is None:
-            _terminate_process_group(proc)
+        _terminate_process_group(proc)
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=1.0)
 
@@ -470,7 +469,12 @@ class ShellSession:
             )
 
             self._command_count += 1
-            read_result = self._exchange(proc, script.encode("utf-8"), token, timeout)
+            try:
+                read_result = self._exchange(proc, script.encode("utf-8"), token, timeout)
+            except BaseException:
+                # 收到 Ctrl+C 等中断时销毁常驻进程组，防止通道失步与哨兵泄漏到下一条命令
+                self._destroy_process()
+                raise
             if read_result.timed_out or read_result.process_exited:
                 self._destroy_process()
 
