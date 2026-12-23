@@ -3,6 +3,7 @@
 import fnmatch
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -162,7 +163,215 @@ _SEARCH_FILES_SCHEMA = ToolSchema(
     },
 )
 
+_MAX_READ_FILE_BYTES = 5 * 1024 * 1024
 _MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+_MAX_REGEX_PATTERN_CHARS = 500
+_MAX_WILDCARD_REPEATS = 3
+_MAX_SAFE_BOUNDED_REPEAT = 5
+_MAX_SEARCH_SECONDS = 5.0
+_QUANTIFIER_BRACE_RE = re.compile(r"\{(\d*)(?:,(\d*))?\}")
+_REGEX_META_CHARS = frozenset(r"\.^$*+?{}[]()|")
+
+
+def _parse_regex_quantifier(pattern: str, idx: int) -> tuple[bool, bool, bool, int]:
+    """解析紧随正则原子/分组后的量词，返回 `(是否重复>1, 是否重度/无界量词, 是否可变长度, 新下标)`。"""
+    if idx >= len(pattern):
+        return False, False, False, idx
+    ch = pattern[idx]
+    if ch in {"*", "+"}:
+        next_idx = idx + 1
+        if next_idx < len(pattern) and pattern[next_idx] in {"?", "+"}:
+            next_idx += 1
+        return True, True, True, next_idx
+    if ch == "?":
+        next_idx = idx + 1
+        if next_idx < len(pattern) and pattern[next_idx] in {"?", "+"}:
+            next_idx += 1
+        return False, False, True, next_idx
+    if ch == "{":
+        match = _QUANTIFIER_BRACE_RE.match(pattern, idx)
+        if match is not None:
+            min_str, max_str = match.group(1), match.group(2)
+            has_comma = "," in match.group(0)
+            if min_str or (has_comma and max_str):
+                next_idx = match.end()
+                if next_idx < len(pattern) and pattern[next_idx] in {"?", "+"}:
+                    next_idx += 1
+                min_val = int(min_str) if min_str else 0
+                if not has_comma:
+                    return (
+                        min_val > 1,
+                        min_val > _MAX_SAFE_BOUNDED_REPEAT,
+                        False,
+                        next_idx,
+                    )
+                if not max_str:
+                    return True, True, True, next_idx
+                max_val = int(max_str)
+                return (
+                    max_val > 1,
+                    max_val > _MAX_SAFE_BOUNDED_REPEAT,
+                    min_val != max_val,
+                    next_idx,
+                )
+    return False, False, False, idx
+
+
+def _alternation_branches_are_safe(branches: list[str]) -> bool:
+    """判断重复分支交替（如 `(foo|bar)+`）是否全部为无前缀重叠的简单字面量。"""
+    if not branches or any(not b for b in branches):
+        return False
+    for branch in branches:
+        if any(ch in _REGEX_META_CHARS for ch in branch):
+            return False
+    for i, left in enumerate(branches):
+        for j, right in enumerate(branches):
+            if i != j and (left.startswith(right) or right.startswith(left)):
+                return False
+    return True
+
+
+@dataclass(slots=True)
+class _RegexGroupFrame:
+    """正则安全静态扫描时的分组栈帧。"""
+
+    branch_start: int
+    has_heavy_quantifier: bool = False
+    has_variable_quantifier: bool = False
+    has_alternation: bool = False
+    branches: list[str] = field(default_factory=list)
+
+
+def _validate_regex_safety(pattern: str) -> str | None:
+    """静态校验正则模式以防范明显 ReDoS（超长模式、嵌套量词、歧义重复交替、反向引用与过量通配）。"""
+    if len(pattern) > _MAX_REGEX_PATTERN_CHARS:
+        return (
+            f"Error: regular expression pattern is too long "
+            f"(max {_MAX_REGEX_PATTERN_CHARS} characters)."
+        )
+
+    stack: list[_RegexGroupFrame] = [_RegexGroupFrame(branch_start=0)]
+    wildcard_repeats = 0
+    idx = 0
+    length = len(pattern)
+
+    while idx < length:
+        ch = pattern[idx]
+        if ch == "\\":
+            if idx + 1 < length and pattern[idx + 1].isdigit() and pattern[idx + 1] != "0":
+                return "Error: regular expression rejected as potentially unsafe (backreferences are not allowed)."
+            idx += 2
+            is_rep, is_heavy, is_var, idx = _parse_regex_quantifier(pattern, idx)
+            if is_heavy:
+                stack[-1].has_heavy_quantifier = True
+            if is_var or is_rep:
+                stack[-1].has_variable_quantifier = stack[-1].has_variable_quantifier or is_var
+            continue
+
+        if ch == "[":
+            idx += 1
+            if idx < length and pattern[idx] == "^":
+                idx += 1
+            if idx < length and pattern[idx] == "]":
+                idx += 1
+            while idx < length and pattern[idx] != "]":
+                if pattern[idx] == "\\":
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < length:
+                idx += 1
+            is_rep, is_heavy, is_var, idx = _parse_regex_quantifier(pattern, idx)
+            if is_heavy:
+                stack[-1].has_heavy_quantifier = True
+            if is_var:
+                stack[-1].has_variable_quantifier = True
+            continue
+
+        if ch == "(":
+            group_body_start = idx + 1
+            if idx + 1 < length and pattern[idx + 1] == "?":
+                if pattern.startswith("(?P=", idx):
+                    return "Error: regular expression rejected as potentially unsafe (backreferences are not allowed)."
+                # 跳过 (?P<name>...) / (?:...) / (?=...) 等分组前缀，避免误把 '?' 视作量词
+                if pattern.startswith("(?P<", idx):
+                    close_angle = pattern.find(">", idx + 4)
+                    group_body_start = close_angle + 1 if close_angle != -1 else idx + 2
+                elif pattern.startswith(("(?<=", "(?<!"), idx):
+                    group_body_start = idx + 4
+                elif pattern.startswith(("(?:", "(?=", "(?!", "(?>"), idx):
+                    group_body_start = idx + 3
+                else:
+                    # (?imsx...) 标志组
+                    colon_or_end = idx + 2
+                    while colon_or_end < length and pattern[colon_or_end] not in {":", ")"}:
+                        colon_or_end += 1
+                    group_body_start = (
+                        colon_or_end + 1
+                        if colon_or_end < length and pattern[colon_or_end] == ":"
+                        else colon_or_end
+                    )
+            stack.append(_RegexGroupFrame(branch_start=group_body_start))
+            idx = group_body_start
+            continue
+
+        if ch == "|":
+            frame = stack[-1]
+            frame.has_alternation = True
+            frame.branches.append(pattern[frame.branch_start : idx])
+            frame.branch_start = idx + 1
+            idx += 1
+            continue
+
+        if ch == ")":
+            if len(stack) == 1:
+                idx += 1
+                continue
+            frame = stack.pop()
+            if frame.has_alternation:
+                frame.branches.append(pattern[frame.branch_start : idx])
+            idx += 1
+            is_rep, is_heavy, is_var, idx = _parse_regex_quantifier(pattern, idx)
+            if is_rep and frame.has_heavy_quantifier:
+                return (
+                    "Error: regular expression rejected as potentially unsafe (nested quantifiers)."
+                )
+            if is_heavy and frame.has_variable_quantifier:
+                return (
+                    "Error: regular expression rejected as potentially unsafe (nested quantifiers)."
+                )
+            if (
+                is_heavy
+                and frame.has_alternation
+                and not _alternation_branches_are_safe(frame.branches)
+            ):
+                return (
+                    "Error: regular expression rejected as potentially unsafe "
+                    "(ambiguous repeated alternation)."
+                )
+            if frame.has_heavy_quantifier or is_heavy:
+                stack[-1].has_heavy_quantifier = True
+            if frame.has_variable_quantifier or is_var:
+                stack[-1].has_variable_quantifier = True
+            continue
+
+        # 普通单字符原子（含 '.'）
+        atom = ch
+        idx += 1
+        is_rep, is_heavy, is_var, idx = _parse_regex_quantifier(pattern, idx)
+        if atom == "." and is_heavy:
+            wildcard_repeats += 1
+            if wildcard_repeats > _MAX_WILDCARD_REPEATS:
+                return (
+                    "Error: regular expression rejected as potentially unsafe "
+                    "(too many unbounded wildcard quantifiers)."
+                )
+        if is_heavy:
+            stack[-1].has_heavy_quantifier = True
+        if is_var:
+            stack[-1].has_variable_quantifier = True
+
+    return None
 
 
 def _is_positive_int(value: Any) -> bool:
@@ -216,8 +425,13 @@ def _resolve_path(
     return target, None
 
 
-def _read_utf8_text(target: Path) -> tuple[str | None, str | None]:
-    """校验目标为普通文本文件并读取 UTF-8 内容。"""
+def _read_utf8_text(
+    target: Path,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[str | None, str | None]:
+    """校验目标为普通文本文件、未超大小上限并读取 UTF-8 内容。"""
+    limit = _MAX_READ_FILE_BYTES if max_bytes is None else max_bytes
     if not target.exists():
         return None, f"Error: file not found: '{target}'."
     if target.is_dir():
@@ -226,9 +440,22 @@ def _read_utf8_text(target: Path) -> tuple[str | None, str | None]:
         return None, f"Error: '{target}' is not a regular file."
 
     try:
-        raw_bytes = target.read_bytes()
+        size = target.stat().st_size
+        if size > limit:
+            return (
+                None,
+                f"Error: '{target}' is too large to read ({size} bytes > limit {limit} bytes).",
+            )
+        with target.open("rb") as fh:
+            raw_bytes = fh.read(limit + 1)
     except OSError as exc:
         return None, f"Error reading '{target}': {exc}"
+
+    if len(raw_bytes) > limit:
+        return (
+            None,
+            f"Error: '{target}' is too large to read (exceeds limit {limit} bytes).",
+        )
 
     if b"\x00" in raw_bytes:
         return None, f"Error: '{target}' appears to be a binary file."
@@ -558,11 +785,19 @@ class SearchFilesTool:
 
         compiled: re.Pattern[str] | None = None
         if is_regex:
+            if len(raw_pattern) > _MAX_REGEX_PATTERN_CHARS:
+                return (
+                    f"Error: regular expression pattern is too long "
+                    f"(max {_MAX_REGEX_PATTERN_CHARS} characters)."
+                )
             flags = 0 if case_sensitive else re.IGNORECASE
             try:
                 compiled = re.compile(raw_pattern, flags)
             except re.error as exc:
                 return f"Error: invalid regular expression: {exc}"
+            safety_err = _validate_regex_safety(raw_pattern)
+            if safety_err is not None:
+                return safety_err
         needle = raw_pattern if case_sensitive else raw_pattern.lower()
 
         root = _workspace_root(self.workspace)
@@ -599,8 +834,13 @@ class SearchFilesTool:
         matches: list[str] = []
         matched_files: set[str] = set()
         truncated_matches = False
+        timed_out = False
+        deadline = time.monotonic() + _MAX_SEARCH_SECONDS
 
         for file_path, display_path in files_to_scan:
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
             if not _is_within_workspace(file_path, root):
                 continue
             try:
@@ -617,6 +857,9 @@ class SearchFilesTool:
                 continue
 
             for lineno, line in enumerate(text.splitlines(), start=1):
+                if lineno % 256 == 0 and time.monotonic() > deadline:
+                    timed_out = True
+                    break
                 hit = (
                     compiled.search(line) is not None
                     if compiled is not None
@@ -630,10 +873,14 @@ class SearchFilesTool:
                 matched_files.add(display_path)
                 excerpt = line if len(line) <= 200 else f"{line[:199]}…"
                 matches.append(f"{display_path}:{lineno}: {excerpt}")
-            if truncated_matches:
+            if truncated_matches or timed_out:
                 break
 
         if not matches:
+            if timed_out:
+                return (
+                    f"Error: search timed out after {_MAX_SEARCH_SECONDS:.1f}s for '{raw_pattern}'."
+                )
             return f"No matches for '{raw_pattern}' in '{target}'."
 
         header = (
@@ -643,4 +890,8 @@ class SearchFilesTool:
         parts = [header, *matches]
         if truncated_matches:
             parts.append(f"... [reached max_matches={limit}; narrow path or glob to see more]")
+        elif timed_out:
+            parts.append(
+                f"... [search timed out after {_MAX_SEARCH_SECONDS:.1f}s; narrow path or pattern]"
+            )
         return _truncate("\n".join(parts), self.max_output_chars)

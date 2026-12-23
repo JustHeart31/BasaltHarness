@@ -197,12 +197,34 @@ class TodoStopHook:
     """在 Agent 准备结束时检查 TodoStore；若仍有未完成项则打回续跑。"""
 
     store: TodoStore
+    max_bounces: int = 3
+    _bounces: int = field(default=0, init=False, repr=False)
+    _last_steps: int = field(default=0, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.max_bounces, bool) or self.max_bounces < 1:
+            raise ValueError("max_bounces must be at least 1")
+
+    def reset(self) -> None:
+        """重置连续打回计数与步数游标。"""
+        self._bounces = 0
+        self._last_steps = 0
 
     def __call__(self, context: StopContext) -> StopDecision:
-        """存在未完成待办事项时阻止提前停止，并列出剩余项反馈给模型。"""
-        if self.store.is_all_completed():
+        """存在未完成待办事项时阻止提前停止，超过 max_bounces 后放行避免死循环。"""
+        if context.stop_reason == "max_steps" or self.store.is_all_completed():
+            self.reset()
             return StopDecision.stop()
 
+        if context.steps < self._last_steps:
+            self._bounces = 0
+        self._last_steps = context.steps
+
+        if self._bounces >= self.max_bounces:
+            self.reset()
+            return StopDecision.stop()
+
+        self._bounces += 1
         remaining = "\n".join(
             f"- [{item.status}] {item.id}: {item.content}" for item in self.store.pending_items
         )

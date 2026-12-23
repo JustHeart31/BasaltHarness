@@ -452,3 +452,109 @@ def test_subagent_max_steps_empty_content_triggers_wrapup_and_fallback(tmp_path:
     fallback_res = fallback_runner.run("inspect", profile="research", max_steps=2)
     assert fallback_res.stop_reason == "max_steps"
     assert fallback_res.content == "Earlier partial clue in core.py"
+
+
+def test_nested_subagent_auto_attaches_guarded_child_and_blocks_extra_bypass(
+    tmp_path: Path,
+) -> None:
+    """P1-15: max_depth > 1 应自动注入深度递增的子 run_subagent，且禁止 extra_tools 绕过深度限制。"""
+    nested_profile = SubagentProfile(
+        name="planner",
+        description="Planner allowed to delegate.",
+        system_prompt="Plan and delegate.",
+        allowed_tools=frozenset({"read_file", "run_subagent"}),
+        max_steps=4,
+    )
+    # 深度 0 (第 1 层子 Agent) 调 run_subagent -> 深度 1 (第 2 层子 Agent) 不可再看到 run_subagent
+    model = _StubModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="sub_lvl2",
+                        name="run_subagent",
+                        arguments={"task": "level 2 task", "profile": "planner"},
+                    ),
+                )
+            ),
+            ModelResponse(content="level 2 done"),
+            ModelResponse(content="level 1 done"),
+        ]
+    )
+    # 故意传入一个深度 0 的未受限 RunSubagentTool 作为 extra_tools，验证不会被拿来绕过 max_depth
+    unguarded_runner = SubagentRunner(
+        model=_StubModel([]),
+        workspace=tmp_path,
+        profiles={"planner": nested_profile},
+        max_depth=2,
+        current_depth=0,
+    )
+    runner = SubagentRunner(
+        model=model,
+        workspace=tmp_path,
+        profiles={"planner": nested_profile},
+        extra_tools=[RunSubagentTool(runner=unguarded_runner)],
+        max_depth=2,
+        current_depth=0,
+    )
+
+    result = runner.run("level 1 task", profile="planner")
+    assert result.content == "level 1 done"
+    assert "run_subagent" in model.tool_names[0]
+    assert "run_subagent" not in model.tool_names[1]
+
+
+def test_subagent_max_steps_wrapup_triggers_with_narration_and_handles_transcript_oserror(
+    tmp_path: Path,
+) -> None:
+    """P1-15: 最后一步带旁白文本+tool_calls 触达 max_steps 时应触发收尾摘要；写留痕 OSError 不丢失结果。"""
+    # 1. 带旁白的 tool_calls 触达 max_steps -> 触发无工具收尾总结替换临时旁白
+    model = _StubModel(
+        [
+            ModelResponse(
+                content="Let me inspect files first...",
+                tool_calls=(ToolCall(id="c1", name="list_dir", arguments={}),),
+                usage=TokenUsage(50, 10, 60),
+            ),
+            ModelResponse(
+                content="Final synthesized report from findings.",
+                usage=TokenUsage(80, 20, 100),
+            ),
+        ]
+    )
+    # 将 transcript_dir 指向已存在的普通文件，强制 mkdir/write 触发 OSError
+    blocked_dir = tmp_path / "not_a_dir"
+    blocked_dir.write_text("file blocking dir creation", encoding="utf-8")
+
+    runner = SubagentRunner(model=model, workspace=tmp_path, transcript_dir=blocked_dir)
+    res = runner.run("inspect", profile="research", max_steps=1)
+    assert res.stop_reason == "max_steps"
+    assert res.content == "Final synthesized report from findings."
+    assert model.tool_names[-1] == []
+    assert res.usage == TokenUsage(130, 30, 160)
+    assert res.transcript_path is None
+
+    # 2. 收尾调用抛非 ModelError 的任意异常（如 RuntimeError）时，回退最近非空旁白文本
+    class _CrashWrapupModel:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def generate(
+            self,
+            messages: Sequence[Message],
+            tools: Sequence[ToolSchema] = (),
+        ) -> ModelResponse:
+            del messages, tools
+            self._calls += 1
+            if self._calls == 1:
+                return ModelResponse(
+                    content="Partial narration before crash",
+                    tool_calls=(ToolCall(id="c1", name="list_dir", arguments={}),),
+                )
+            raise RuntimeError("unexpected wrapup failure")
+
+    fallback_res = SubagentRunner(model=_CrashWrapupModel(), workspace=tmp_path).run(
+        "inspect", profile="research", max_steps=1
+    )
+    assert fallback_res.stop_reason == "max_steps"
+    assert fallback_res.content == "Partial narration before crash"

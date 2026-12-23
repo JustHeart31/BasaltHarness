@@ -413,3 +413,160 @@ def test_workspace_large_file_tracking_diff_apply_and_rollback(tmp_path: Path) -
     with pytest.raises(WorkspaceError, match="max_snapshot_file_bytes"):
         ws_rb.rollback()
     assert (rb_dir / "small.dat").read_bytes() == b"changed-small"
+
+
+def test_workspace_delete_file_unlinks_internal_symlink_without_deleting_target(
+    tmp_path: Path,
+) -> None:
+    """P1-1: delete_file() 删除工作区内符号链接时仅移除链接本身，绝不误删目标文件，并拒绝越界链接。"""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_text("do-not-delete\n", encoding="utf-8")
+
+    root = tmp_path / "ws"
+    root.mkdir()
+    target_file = root / "real.txt"
+    target_file.write_text("precious\n", encoding="utf-8")
+    nested_dir = root / "sub"
+    nested_dir.mkdir()
+    internal_link = nested_dir / "link.txt"
+    internal_link.symlink_to(target_file)
+    dangling_link = root / "dangling.txt"
+    dangling_link.symlink_to(root / "nonexistent_inside.txt")
+    escape_link = root / "escape.txt"
+    escape_link.symlink_to(outside_file)
+    escape_dir_link = root / "escape_dir"
+    escape_dir_link.symlink_to(outside_dir)
+
+    ws = Workspace(root)
+
+    # 1) 删除内部符号链接：仅删除链接本身并清理空父目录，原目标文件完好无损
+    assert ws.delete_file("sub/link.txt") is True
+    assert not internal_link.is_symlink()
+    assert not nested_dir.exists()
+    assert target_file.is_file()
+    assert target_file.read_text(encoding="utf-8") == "precious\n"
+
+    # 2) 悬空但指向工作区内的符号链接也可安全删除
+    assert ws.delete_file("dangling.txt") is True
+    assert not dangling_link.is_symlink()
+
+    # 3) 指向工作区外的符号链接与经由越界目录符号链接的路径必须拒绝
+    with pytest.raises(WorkspaceError, match="escapes workspace"):
+        ws.delete_file("escape.txt")
+    with pytest.raises(WorkspaceError, match="escapes workspace"):
+        ws.delete_file("escape_dir/secret.txt")
+    assert outside_file.read_text(encoding="utf-8") == "do-not-delete\n"
+    assert escape_link.is_symlink()
+
+
+def test_workspace_file_directory_swap_rollback_and_apply_to_source(tmp_path: Path) -> None:
+    """P1-2: 文件与同名目录互换时，rollback() 与 apply_to_source() 均不得触发 IsADirectoryError。"""
+    # 1) direct 模式 rollback()：覆盖 文件->目录、目录->文件、文件->空目录 三种互换
+    rb_root = tmp_path / "rb_swap"
+    rb_root.mkdir()
+    (rb_root / "a.txt").write_text("file-a\n", encoding="utf-8")
+    (rb_root / "b").mkdir()
+    (rb_root / "b" / "child.txt").write_text("child-b\n", encoding="utf-8")
+    (rb_root / "empty_swap").write_text("orig-empty\n", encoding="utf-8")
+
+    ws_rb = Workspace(rb_root, mode="direct")
+
+    # a.txt: 文件 -> 目录/子文件
+    (rb_root / "a.txt").unlink()
+    (rb_root / "a.txt").mkdir()
+    (rb_root / "a.txt" / "child.txt").write_text("now-dir\n", encoding="utf-8")
+
+    # b: 目录/子文件 -> 同名文件
+    shutil.rmtree(rb_root / "b")
+    (rb_root / "b").write_text("now-file\n", encoding="utf-8")
+
+    # empty_swap: 文件 -> 空目录
+    (rb_root / "empty_swap").unlink()
+    (rb_root / "empty_swap").mkdir()
+
+    ws_rb.rollback()
+    assert (rb_root / "a.txt").is_file()
+    assert (rb_root / "a.txt").read_text(encoding="utf-8") == "file-a\n"
+    assert (rb_root / "b").is_dir()
+    assert (rb_root / "b" / "child.txt").read_text(encoding="utf-8") == "child-b\n"
+    assert (rb_root / "empty_swap").is_file()
+    assert (rb_root / "empty_swap").read_text(encoding="utf-8") == "orig-empty\n"
+    assert not ws_rb.diff().has_changes
+
+    # 2) isolated copy 模式 apply_to_source()：覆盖 目录->文件 与 文件->目录 双向合回
+    src_root = tmp_path / "apply_swap"
+    src_root.mkdir()
+    (src_root / "foo").mkdir()
+    (src_root / "foo" / "bar.txt").write_text("in-dir\n", encoding="utf-8")
+    (src_root / "alpha").write_text("as-file\n", encoding="utf-8")
+
+    with Workspace(src_root, mode="copy") as ws_iso:
+        # foo: 目录/子文件 -> 同名文件（字典序 "foo" < "foo/bar.txt"）
+        shutil.rmtree(ws_iso.root / "foo")
+        (ws_iso.root / "foo").write_text("now-a-file\n", encoding="utf-8")
+
+        # alpha: 文件 -> 目录/子文件
+        (ws_iso.root / "alpha").unlink()
+        (ws_iso.root / "alpha").mkdir()
+        (ws_iso.root / "alpha" / "nested.txt").write_text("now-in-dir\n", encoding="utf-8")
+
+        ws_iso.apply_to_source()
+
+    assert (src_root / "foo").is_file()
+    assert (src_root / "foo").read_text(encoding="utf-8") == "now-a-file\n"
+    assert (src_root / "alpha").is_dir()
+    assert (src_root / "alpha" / "nested.txt").read_text(encoding="utf-8") == "now-in-dir\n"
+
+
+def test_workspace_worktree_mode_on_git_subdirectory(tmp_path: Path) -> None:
+    """P1-3: 在 Git 子目录创建 worktree 时应按 --show-prefix 对齐根目录、精确合回并完整清理。"""
+    if shutil.which("git") is None:
+        pytest.skip("git executable is not available")
+
+    repo = tmp_path / "mono_repo"
+    subdir = repo / "packages" / "sub"
+    subdir.mkdir(parents=True)
+    _git(repo, "init")
+    (repo / "root_only.txt").write_text("root\n", encoding="utf-8")
+    (subdir / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial monorepo")
+
+    with Workspace(subdir, mode="worktree") as ws:
+        wt_scoped_root = ws.root
+        # worktree 根目录应指向 tree/packages/sub，仅管理子目录内文件
+        assert wt_scoped_root.name == "sub"
+        assert wt_scoped_root.parent.name == "packages"
+        wt_tmp_parent = wt_scoped_root.parents[2]
+        assert wt_tmp_parent.name.startswith("basalt-ws-wt-")
+        assert ws.list_files() == ("mod.py",)
+
+        ws.write_text("mod.py", "X = 2\n")
+        ws.write_text("extra.py", "Y = 3\n")
+        assert (subdir / "mod.py").read_text(encoding="utf-8") == "X = 1\n"
+
+        applied = ws.apply_to_source()
+        assert {c.path for c in applied.changes} == {"extra.py", "mod.py"}
+        assert (subdir / "mod.py").read_text(encoding="utf-8") == "X = 2\n"
+        assert (subdir / "extra.py").read_text(encoding="utf-8") == "Y = 3\n"
+        # 不得出现错位的 packages/sub/packages/sub/mod.py
+        assert not (subdir / "packages").exists()
+        assert (repo / "root_only.txt").read_text(encoding="utf-8") == "root\n"
+
+    # close() 后整个临时 worktree 父目录与 git worktree 注册信息均应完全清理
+    assert not wt_tmp_parent.exists()
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert str(wt_tmp_parent) not in proc.stdout
+
+    # 未提交进 HEAD 的子目录应干净报错且不残留临时 worktree
+    untracked_sub = repo / "untracked_pkg"
+    untracked_sub.mkdir()
+    with pytest.raises(WorkspaceError, match="does not exist in HEAD"):
+        Workspace(untracked_sub, mode="worktree")

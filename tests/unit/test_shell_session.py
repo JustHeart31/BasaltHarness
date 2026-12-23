@@ -393,3 +393,216 @@ def test_shell_session_destroys_process_and_recovers_on_keyboard_interrupt(
         assert next_res.elapsed_seconds < 1.5
     finally:
         session.close()
+
+
+def test_shell_session_large_output_tail_scan_stays_linear_and_fast(tmp_path: Path) -> None:
+    """P1-9: 兆级 stdout/stderr 双流输出应采用尾部窗口检索哨兵，保持 O(N) 线性耗时。"""
+    session = ShellSession(session_id="perf-tail")
+    session.start(EnvironmentConfig(workspace=tmp_path, default_timeout=15.0))
+    try:
+        res = session.execute(
+            ExecutionRequest(
+                command=(
+                    'python3 -c "import sys; '
+                    "sys.stdout.write('A' * 2_000_000); sys.stdout.flush(); "
+                    "sys.stderr.write('B' * 2_000_000); sys.stderr.flush()\""
+                ),
+                timeout=10.0,
+            )
+        )
+        assert res.ok is True
+        assert len(res.stdout) == 2_000_000
+        assert len(res.stderr) == 2_000_000
+        assert res.elapsed_seconds < 5.0
+    finally:
+        session.close()
+
+
+def test_shell_session_request_cwd_restores_pwd_and_failed_cd_skips_command(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """P1-10 & P1-13: request.cwd 仅单次生效并恢复 $PWD；cd 失败时跳过命令并返回非零码。"""
+    sub1 = tmp_path / "sub1"
+    sub2 = tmp_path / "sub2"
+    sub1.mkdir()
+    sub2.mkdir()
+
+    session = ShellSession(session_id="cwd-restore")
+    session.start(EnvironmentConfig(workspace=tmp_path, default_timeout=5.0))
+    try:
+        # 持久化 cd 到 sub1
+        assert session.execute(ExecutionRequest(command="cd sub1")).ok is True
+        assert session.execute(ExecutionRequest(command="pwd")).stdout.strip() == str(
+            sub1.resolve()
+        )
+
+        # P1-13: 单次 request.cwd 切到 sub2 执行（甚至命令内再 cd ..），结束后必须恢复为 sub1
+        one_off = session.execute(ExecutionRequest(command="pwd && cd ..", cwd="sub2"))
+        assert one_off.ok is True
+        assert one_off.stdout.strip() == str(sub2.resolve())
+        after_pwd = session.execute(ExecutionRequest(command="pwd"))
+        assert after_pwd.ok is True
+        assert after_pwd.stdout.strip() == str(sub1.resolve())
+
+        # P1-10: 模拟路径解析通过但 bash 执行 cd 时目录已消失，必须跳过 eval 并返回非零退出码
+        vanished = tmp_path / "vanished_dir"
+        marker = tmp_path / "should_not_exist.txt"
+        monkeypatch.setattr(
+            "basalt_harness.sandbox.session._resolve_cwd_with_boundary",
+            lambda _ws, _cwd: (vanished, None),
+        )
+        failed = session.execute(
+            ExecutionRequest(
+                command=f"echo RAN > {marker}",
+                cwd="vanished_dir",
+            )
+        )
+        assert failed.ok is False
+        assert failed.exit_code != 0
+        assert not marker.exists()
+        assert session.is_alive is True
+
+        # 会话 $PWD 保持 sub1 不受破坏
+        monkeypatch.undo()
+        still_sub1 = session.execute(ExecutionRequest(command="pwd"))
+        assert still_sub1.ok is True
+        assert still_sub1.stdout.strip() == str(sub1.resolve())
+    finally:
+        session.close()
+
+
+def test_shell_session_background_child_with_shell_exit_returns_real_code_fast(
+    tmp_path: Path,
+) -> None:
+    """P1-11: 后台子进程继承 stdout/stderr 且主 shell exit 时，不应挂满超时并应返回真实退出码。"""
+    pid_file = tmp_path / "bg.pid"
+    session = ShellSession(session_id="bg-exit")
+    session.start(EnvironmentConfig(workspace=tmp_path, default_timeout=5.0))
+    try:
+        res0 = session.execute(
+            ExecutionRequest(
+                command=f"echo before_exit; echo err_line >&2; sleep 10 & echo $! > {pid_file}; exit 0",
+                timeout=5.0,
+            )
+        )
+        assert res0.timed_out is False
+        assert res0.exit_code == 0
+        assert "before_exit\n" in res0.stdout
+        assert "err_line\n" in res0.stderr
+        assert res0.elapsed_seconds < 2.0
+        assert session.is_alive is False
+
+        # 后台子进程所在进程组已被终止
+        bg_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        still_running = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(bg_pid, 0)
+            except ProcessLookupError:
+                still_running = False
+                break
+            time.sleep(0.02)
+        assert still_running is False
+
+        # 非零退出码同样快速精准返回，且下一次调用自动自愈
+        res17 = session.execute(
+            ExecutionRequest(command="sleep 10 & exit 17", timeout=5.0),
+        )
+        assert res17.timed_out is False
+        assert res17.exit_code == 17
+        assert res17.elapsed_seconds < 2.0
+
+        healed = session.execute(ExecutionRequest(command="echo healed"))
+        assert healed.ok is True
+        assert healed.stdout == "healed\n"
+    finally:
+        session.close()
+
+
+def test_shell_session_setup_commands_reapplied_on_respawn_reset_and_secondary_sessions(
+    tmp_path: Path,
+) -> None:
+    """P1-12: setup_commands 在首次启动不重复跑，且在超时/退出自愈、reset 与次级命名会话均重新执行。"""
+    init_log = tmp_path / "setup_runs.log"
+
+    with EnvironmentManager(
+        base_config=EnvironmentConfig(
+            workspace=tmp_path,
+            default_timeout=5.0,
+            setup_commands=(
+                "export BASALT_SETUP=active",
+                f"echo init >> {init_log}",
+            ),
+        )
+    ) as env_mgr:
+        env_mgr.register_factory("session", SessionLocalEnvironment, default=True)
+
+        # 1) 首次启动：仅运行一次 setup_commands（绝不双跑）
+        r1 = env_mgr.execute("echo $BASALT_SETUP")
+        assert r1.ok is True
+        assert r1.stdout == "active\n"
+        assert len(init_log.read_text(encoding="utf-8").splitlines()) == 1
+
+        # 2) 超时自愈后：setup_commands 必须重新生效
+        t_res = env_mgr.execute(ExecutionRequest(command="sleep 5 & wait", timeout=0.1))
+        assert t_res.timed_out is True
+        r2 = env_mgr.execute("echo $BASALT_SETUP")
+        assert r2.ok is True
+        assert r2.stdout == "active\n"
+        assert len(init_log.read_text(encoding="utf-8").splitlines()) == 2
+
+        # 3) 显式 exit 自愈后：setup_commands 必须重新生效
+        e_res = env_mgr.execute("exit 9")
+        assert e_res.exit_code == 9
+        r3 = env_mgr.execute("echo $BASALT_SETUP")
+        assert r3.ok is True
+        assert r3.stdout == "active\n"
+        assert len(init_log.read_text(encoding="utf-8").splitlines()) == 3
+
+        # 4) reset_session 与次级命名会话：均自动执行 setup_commands
+        env = env_mgr.acquire("session")
+        assert isinstance(env, SessionLocalEnvironment)
+        env.reset_session()
+        r4 = env_mgr.execute("echo $BASALT_SETUP")
+        assert r4.ok is True
+        assert r4.stdout == "active\n"
+        assert len(init_log.read_text(encoding="utf-8").splitlines()) == 4
+
+        r_sec = env.execute_in_session(
+            ExecutionRequest(command="echo $BASALT_SETUP"),
+            session_id="secondary",
+        )
+        assert r_sec.ok is True
+        assert r_sec.stdout == "active\n"
+        assert len(init_log.read_text(encoding="utf-8").splitlines()) == 5
+
+    # 直接构造 ShellSession(setup_commands=...) 时，exit 重建同样保留 setup 状态
+    direct_session = ShellSession(
+        session_id="direct-setup",
+        setup_commands=("export DIRECT_READY=yes",),
+    )
+    direct_session.start(EnvironmentConfig(workspace=tmp_path, default_timeout=5.0))
+    try:
+        assert direct_session.execute(ExecutionRequest(command="echo $DIRECT_READY")).stdout == (
+            "yes\n"
+        )
+        assert direct_session.execute(ExecutionRequest(command="exit 0")).exit_code == 0
+        assert direct_session.execute(ExecutionRequest(command="echo $DIRECT_READY")).stdout == (
+            "yes\n"
+        )
+    finally:
+        direct_session.close()
+
+    # setup_commands 失败时 fail-closed，不留存已启动实例
+    with EnvironmentManager(
+        base_config=EnvironmentConfig(
+            workspace=tmp_path,
+            setup_commands=("false",),
+        )
+    ) as fail_mgr:
+        fail_mgr.register_factory("session", SessionLocalEnvironment, default=True)
+        with pytest.raises(SandboxEnvironmentError, match="Setup command failed"):
+            fail_mgr.execute("echo hi")
+        assert fail_mgr.active_names == ()

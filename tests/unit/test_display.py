@@ -530,3 +530,165 @@ def test_terminal_display_indentation_hierarchy() -> None:
     assert "        ✓ 1: Inspect files" in lines
     assert "Final answer line." in lines
     assert any(line.startswith("✓ completed · ") for line in lines)
+
+
+def test_render_error_and_warning_stop_active_spinner() -> None:
+    """render_error() 与 render_warning() 在输出前应先停止活跃 TTY Spinner 并清行。"""
+    stream = _FakeTTYStream(tty=True)
+    display = TerminalDisplay(
+        DisplayConfig(color_mode="never", spinner_interval=0.02),
+        stream=stream,
+        is_tty=True,
+    )
+
+    display(ModelCallStartedEvent(step=1))
+    spinner = display._spinner
+    assert spinner is not None
+    assert not spinner._stop_event.is_set()
+    display.render_error("request failed")
+    assert spinner._stop_event.is_set()
+    assert spinner._thread is None
+    out_err = stream.getvalue()
+    clear_pos = out_err.rfind("\r\x1b[2K")
+    err_pos = out_err.rfind("✗ request failed\n")
+    assert clear_pos != -1 and err_pos > clear_pos
+
+    display(ModelCallStartedEvent(step=2))
+    assert not spinner._stop_event.is_set()
+    display.render_warning("Interrupted.")
+    assert spinner._stop_event.is_set()
+    assert spinner._thread is None
+    out_warn = stream.getvalue()
+    clear_pos2 = out_warn.rfind("\r\x1b[2K")
+    warn_pos = out_warn.rfind("⚠ Interrupted.\n")
+    assert clear_pos2 != -1 and warn_pos > clear_pos2
+
+
+def test_cli_mid_session_remember_pin_and_forget_visibility(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """REPL 中途 /remember --pin 应立即对下一轮模型可见，/forget 后应立即从模型输入移除。"""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    workspace = tmp_path / "proj"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+
+    class RecordingModel:
+        def __init__(self) -> None:
+            self.model = "fake-model"
+            self.calls: list[list[Message]] = []
+
+        def generate(
+            self,
+            messages: Sequence[Message],
+            tools: Sequence[ToolSchema] = (),
+        ) -> ModelResponse:
+            del tools
+            self.calls.append([dict(m) for m in messages])
+            return ModelResponse(content=f"reply {len(self.calls)}")
+
+    model = RecordingModel()
+    monkeypatch.setattr(
+        OpenAICompatModel,
+        "from_env",
+        classmethod(lambda cls, environ: model),
+    )
+    inputs = iter(
+        [
+            "/remember --pin Always use offline tests",
+            "first question",
+            "/forget always-use-offline-tests",
+            "second question",
+            "exit",
+        ]
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+
+    code = cli.main(["--cwd", str(workspace), "--color", "never"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "Saved memory 'always-use-offline-tests'" in out
+    assert "Deleted memory 'always-use-offline-tests'" in out
+    assert len(model.calls) == 2
+    assert "Always use offline tests" in str(model.calls[0][0]["content"])
+    assert "Always use offline tests" not in str(model.calls[1][0]["content"])
+
+
+def test_cli_validates_max_steps_cwd_and_startup_errors_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """非法 --max-steps、不存在/非目录 --cwd 与损坏技能目录应干净报错并返回 1，不泄出 Traceback。"""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from_env_called = False
+
+    class _SentinelModel:
+        model = "fake-model"
+
+        def generate(
+            self,
+            messages: Sequence[Message],
+            tools: Sequence[ToolSchema] = (),
+        ) -> ModelResponse:
+            del messages, tools
+            return ModelResponse(content="ok")
+
+    def _from_env(cls: type[OpenAICompatModel], environ: dict[str, str]) -> _SentinelModel:
+        nonlocal from_env_called
+        del cls, environ
+        from_env_called = True
+        return _SentinelModel()
+
+    monkeypatch.setattr(OpenAICompatModel, "from_env", classmethod(_from_env))
+
+    # 1. --max-steps <= 0 在加载模型与打印 Banner 前拦截
+    assert cli.main(["--color", "never", "--max-steps", "0", "hi"]) == 1
+    assert "--max-steps" in capsys.readouterr().out
+    assert cli.main(["--color", "never", "--max-steps", "-2", "hi"]) == 1
+    assert "--max-steps" in capsys.readouterr().out
+    assert not from_env_called
+
+    # 2. 不存在的 --cwd 与指向文件的 --cwd 在加载模型与打印 Banner 前拦截
+    missing_dir = tmp_path / "does_not_exist"
+    assert cli.main(["--color", "never", "--cwd", str(missing_dir), "hi"]) == 1
+    out_missing = capsys.readouterr().out
+    assert "does not exist" in out_missing
+    assert "Basalt v" not in out_missing
+
+    regular_file = tmp_path / "not_a_dir.txt"
+    regular_file.write_text("hi", encoding="utf-8")
+    assert cli.main(["--color", "never", "--cwd", str(regular_file), "hi"]) == 1
+    out_file = capsys.readouterr().out
+    assert "not a directory" in out_file
+    assert "Basalt v" not in out_file
+    assert not from_env_called
+
+    # 3. 损坏（非 UTF-8）与重复 ID 的 --skills-dir 应干净报错返回 1
+    bad_utf8_skills = tmp_path / "bad_utf8_skills"
+    bad_utf8_skills.mkdir()
+    (bad_utf8_skills / "broken.md").write_bytes(b"\xff\xfe\xfd")
+    assert (
+        cli.main(["--color", "never", "--cwd", str(tmp_path), "--skills-dir", str(bad_utf8_skills)])
+        == 1
+    )
+    out_utf8 = capsys.readouterr().out
+    assert "✗ " in out_utf8
+    assert "Basalt v" not in out_utf8
+
+    dup_skills = tmp_path / "dup_skills"
+    dup_skills.mkdir()
+    (dup_skills / "a.md").write_text(
+        "---\nid: dup\ndescription: one\n---\nbody1\n", encoding="utf-8"
+    )
+    (dup_skills / "b.md").write_text(
+        "---\nid: dup\ndescription: two\n---\nbody2\n", encoding="utf-8"
+    )
+    assert (
+        cli.main(["--color", "never", "--cwd", str(tmp_path), "--skills-dir", str(dup_skills)]) == 1
+    )
+    out_dup = capsys.readouterr().out
+    assert "✗ " in out_dup
+    assert "Basalt v" not in out_dup

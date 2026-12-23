@@ -1,6 +1,7 @@
 """四步渐进式上下文压缩引擎：tool_result_budget、snip_compact、micro_compact 与 compact_history。"""
 
 import json
+import logging
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,12 +12,16 @@ from basalt_harness.context import estimate_messages_chars
 from basalt_harness.protocols import Model
 from basalt_harness.types import Message
 
+_logger = logging.getLogger(__name__)
+
 _OFFLOAD_MARKER = "[Tool result offloaded to "
 _MICRO_MARKER = "[Compacted tool result:"
 _ARCHIVE_MARKER = "[Archived "
 _COMPACTED_MARKER = "[Compacted]"
 _DIRECTIVES_HEADER = "Preserved user directives:"
 _CONSTRAINTS_SECTION_HEADER = "## User Constraints & Directives (Must Follow)"
+_CURRENT_REQUEST_SECTION_HEADER = "## Current User Request"
+_NO_ACTIVE_REQUEST_PLACEHOLDER = "(no active user request recorded)"
 
 _SUMMARY_SYSTEM_PROMPT = (
     "You compress an AI agent conversation into a concise, strictly factual state summary. "
@@ -62,6 +67,10 @@ class CompactionConfig:
             raise ValueError("tool_result_offload_min_chars must be positive")
         if self.tool_result_preview_chars <= 0:
             raise ValueError("tool_result_preview_chars must be positive")
+        if self.tool_result_preview_chars >= self.tool_result_offload_min_chars:
+            raise ValueError(
+                "tool_result_preview_chars must be less than tool_result_offload_min_chars"
+            )
         if self.snip_keep_head < 0:
             raise ValueError("snip_keep_head must be non-negative")
         if self.snip_target_messages <= self.snip_keep_head + 1:
@@ -141,11 +150,16 @@ def _write_json_transcript(
     return path
 
 
+def _prepare_text_artifact_path(transcript_dir: Path, prefix: str) -> Path:
+    """计算单条工具输出归档文件的目标绝对路径（尚未创建目录或写入磁盘）。"""
+    root = transcript_dir.expanduser().resolve()
+    return root / _make_transcript_filename(prefix, "txt")
+
+
 def _write_text_artifact(transcript_dir: Path, prefix: str, content: str) -> Path:
     """将单条工具完整输出以 UTF-8 文本写入 `.transcripts/`，返回绝对路径。"""
-    root = transcript_dir.expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    path = root / _make_transcript_filename(prefix, "txt")
+    path = _prepare_text_artifact_path(transcript_dir, prefix)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return path
 
@@ -200,34 +214,51 @@ def apply_tool_result_budget(
     if batch_total <= config.tool_result_max_chars:
         return 0, []
 
-    # 按单条长度从大到小筛选超过阈值的条目转存
-    candidates = sorted(
-        (
-            i
-            for i in batch_indices
-            if lengths[i] > config.tool_result_offload_min_chars
-            and not _content_as_text(messages[i].get("content")).startswith(_OFFLOAD_MARKER)
-        ),
-        key=lambda i: lengths[i],
-        reverse=True,
-    )
-
     offloaded = 0
     paths: list[Path] = []
-    for target_idx in candidates:
-        if batch_total <= config.tool_result_max_chars:
-            break
-        raw = _content_as_text(messages[target_idx].get("content"))
-        saved_path = _write_text_artifact(config.transcript_dir, "tool_result", raw)
-        preview = raw[: config.tool_result_preview_chars]
-        replacement = (
-            f"{_OFFLOAD_MARKER}{saved_path} ({len(raw)} chars). "
-            f"Preview (first {len(preview)} chars):]\n{preview}"
+    offloaded_indices: set[int] = set()
+
+    def _offload_pass(min_chars: int) -> None:
+        nonlocal batch_total, offloaded
+        candidates = sorted(
+            (
+                i
+                for i in batch_indices
+                if i not in offloaded_indices
+                and lengths[i] > min_chars
+                and not _content_as_text(messages[i].get("content")).startswith(_OFFLOAD_MARKER)
+            ),
+            key=lambda i: lengths[i],
+            reverse=True,
         )
-        messages[target_idx] = {**messages[target_idx], "content": replacement}
-        batch_total -= len(raw) - len(replacement)
-        offloaded += 1
-        paths.append(saved_path)
+        for target_idx in candidates:
+            if batch_total <= config.tool_result_max_chars:
+                break
+            raw = _content_as_text(messages[target_idx].get("content"))
+            saved_path = _prepare_text_artifact_path(config.transcript_dir, "tool_result")
+            preview = raw[: config.tool_result_preview_chars]
+            replacement = (
+                f"{_OFFLOAD_MARKER}{saved_path} ({len(raw)} chars). "
+                f"Preview (first {len(preview)} chars):]\n{preview}"
+            )
+            if len(replacement) >= len(raw):
+                continue
+            saved_path.parent.mkdir(parents=True, exist_ok=True)
+            saved_path.write_text(raw, encoding="utf-8")
+            messages[target_idx] = {**messages[target_idx], "content": replacement}
+            batch_total -= len(raw) - len(replacement)
+            offloaded += 1
+            offloaded_indices.add(target_idx)
+            paths.append(saved_path)
+
+    # 第一轮：按单条长度从大到小转存超过 tool_result_offload_min_chars 的条目
+    _offload_pass(config.tool_result_offload_min_chars)
+
+    # 第二轮兜底：并发多条中等结果仍超预算时，放宽阈值至 preview_chars * 2 继续转存最大剩余条目
+    if batch_total > config.tool_result_max_chars:
+        fallback_min_chars = config.tool_result_preview_chars * 2
+        if fallback_min_chars < config.tool_result_offload_min_chars:
+            _offload_pass(fallback_min_chars)
 
     return offloaded, paths
 
@@ -263,13 +294,32 @@ def _parse_bullet_lines_after(text: str, header: str) -> list[str]:
     return items
 
 
+def _parse_section_text_after(text: str, header: str) -> str:
+    """提取指定 Markdown 节标题之后、下一个 `## ` 节之前的正文文本。"""
+    lines = text.splitlines()
+    start_idx = -1
+    for idx, line in enumerate(lines):
+        if line.strip() == header:
+            start_idx = idx + 1
+            break
+    if start_idx < 0:
+        return ""
+
+    body_lines: list[str] = []
+    for line in lines[start_idx:]:
+        if line.strip().startswith("## "):
+            break
+        body_lines.append(line)
+    return "\n".join(body_lines).strip()
+
+
 def _extract_directives_from_messages(
     messages: Sequence[Message],
     *,
     max_directive_chars: int,
     exclude_text: str | None = None,
 ) -> list[str]:
-    """从消息序列提取用户指令，并链式继承旧 `[Archived]`/`[Compacted]` 中的保留约束。"""
+    """从消息序列提取用户指令，并链式继承旧 `[Archived]`/`[Compacted]` 中的保留约束与前序请求。"""
     excluded_norm = (
         _normalize_directive(exclude_text, max_directive_chars)
         if exclude_text is not None and exclude_text.strip()
@@ -291,11 +341,20 @@ def _extract_directives_from_messages(
             continue
         if raw.startswith(_ARCHIVE_MARKER):
             for inherited in _parse_bullet_lines_after(raw, _DIRECTIVES_HEADER):
+                if excluded_norm is not None and inherited == excluded_norm:
+                    continue
                 add_item(inherited)
             continue
         if raw.startswith(_COMPACTED_MARKER):
             for inherited in _parse_bullet_lines_after(raw, _CONSTRAINTS_SECTION_HEADER):
+                if excluded_norm is not None and inherited == excluded_norm:
+                    continue
                 add_item(inherited)
+            prior_request = _parse_section_text_after(raw, _CURRENT_REQUEST_SECTION_HEADER)
+            if prior_request and prior_request != _NO_ACTIVE_REQUEST_PLACEHOLDER:
+                normalized_req = _normalize_directive(prior_request, max_directive_chars)
+                if excluded_norm is None or normalized_req != excluded_norm:
+                    add_item(normalized_req)
             continue
 
         normalized = _normalize_directive(raw, max_directive_chars)
@@ -435,8 +494,13 @@ def micro_compact(
         if raw.startswith(_MICRO_MARKER) or len(raw) <= config.micro_min_result_chars:
             continue
 
-        saved_path = _write_text_artifact(config.transcript_dir, "micro", raw)
+        saved_path = _prepare_text_artifact_path(config.transcript_dir, "micro")
         placeholder = f"{_MICRO_MARKER} full output ({len(raw)} chars) saved to {saved_path}]"
+        # 路径过长时占位符可能不短于原文，跳过替换避免反向膨胀上下文
+        if len(placeholder) >= len(raw):
+            continue
+        saved_path.parent.mkdir(parents=True, exist_ok=True)
+        saved_path.write_text(raw, encoding="utf-8")
         messages[idx] = {**messages[idx], "content": placeholder}
         current_chars -= len(raw) - len(placeholder)
         compacted_count += 1
@@ -462,7 +526,7 @@ def _find_active_user_request(
         if text.startswith(_ARCHIVE_MARKER) or text.startswith(_COMPACTED_MARKER):
             continue
         return text
-    return "(no active user request recorded)"
+    return _NO_ACTIVE_REQUEST_PLACEHOLDER
 
 
 def _format_history_for_summary(messages: Sequence[Message], max_chars: int) -> str:
@@ -537,6 +601,10 @@ def _generate_factual_summary(
     try:
         response = model.generate(prompt_messages, tools=())
     except Exception:
+        _logger.warning(
+            "Step 4 factual summary generation failed; falling back to local summary.",
+            exc_info=True,
+        )
         return _fallback_factual_summary(history_messages, transcript_path)
 
     summary = (response.content or "").strip()
@@ -552,12 +620,18 @@ def compact_history(
     model: Model | None = None,
     current_user_prompt: str | None = None,
     pinned_constraints: Sequence[str] = (),
+    source_messages: Sequence[Message] | None = None,
 ) -> tuple[bool, Path | None]:
-    """Step 4：字符数仍超限时，落盘全文、硬保活用户约束、生成事实摘要并分离当前请求。"""
+    """Step 4：字符数仍超限时，落盘全文、硬保活用户约束、生成事实摘要并分离当前请求。
+
+    若提供 `source_messages`（例如 Step 3 micro_compact 前的快照），则归档与摘要生成优先读取
+    该完整历史，避免摘要模型只看到占位符而丢失工具输出事实。
+    """
     if estimate_messages_chars(messages) <= config.context_char_limit:
         return False, None
 
-    transcript_path = _write_json_transcript(config.transcript_dir, "compact", messages)
+    summary_source = source_messages if source_messages is not None else messages
+    transcript_path = _write_json_transcript(config.transcript_dir, "compact", summary_source)
     system_prefix, body = _split_system_prefix(messages)
     groups = _group_atomic_messages(body)
 
@@ -568,7 +642,17 @@ def compact_history(
         unread_tail_group = groups[-1]
         history_groups = groups[:-1]
 
-    history_messages = [msg for group in history_groups for msg in group]
+    if source_messages is not None:
+        _, source_body = _split_system_prefix(source_messages)
+        source_groups = _group_atomic_messages(source_body)
+        if source_groups and source_groups[-1][-1].get("role") == "tool":
+            source_history_groups = source_groups[:-1]
+        else:
+            source_history_groups = source_groups
+        history_messages = [msg for group in source_history_groups for msg in group]
+    else:
+        history_messages = [msg for group in history_groups for msg in group]
+
     active_request = _find_active_user_request(body, current_user_prompt)
     extracted_directives = _extract_directives_from_messages(
         history_messages,
@@ -593,7 +677,7 @@ def compact_history(
         bullet_lines = "\n".join(f"- {item}" for item in preserved)
         sections.append(f"{_CONSTRAINTS_SECTION_HEADER}\n{bullet_lines}")
     sections.append(f"## Factual State Summary\n{factual_summary}")
-    sections.append(f"## Current User Request\n{active_request}")
+    sections.append(f"{_CURRENT_REQUEST_SECTION_HEADER}\n{active_request}")
 
     compacted_message: Message = {
         "role": "user",
@@ -643,7 +727,9 @@ class ContextCompactor:
 
         # Step 3: 前两步后若仍超过 CONTEXT_CHAR_LIMIT 才触发 micro_compact
         micro_count = 0
+        pre_micro_messages: list[Message] | None = None
         if estimate_messages_chars(messages) > self.config.context_char_limit:
+            pre_micro_messages = [dict(msg) for msg in messages]
             micro_count, micro_paths = micro_compact(messages, self.config)
             if micro_count > 0:
                 ran_steps.append("micro_compact")
@@ -658,6 +744,7 @@ class ContextCompactor:
                 model=model,
                 current_user_prompt=current_user_prompt,
                 pinned_constraints=pinned_constraints,
+                source_messages=pre_micro_messages if micro_count > 0 else None,
             )
             if did_compact_history:
                 ran_steps.append("compact_history")

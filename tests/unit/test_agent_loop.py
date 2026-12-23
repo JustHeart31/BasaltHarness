@@ -387,11 +387,11 @@ def test_hooks_enforce_permissions_normalize_output_and_control_stop(tmp_path: P
 
 
 def test_stop_hook_cannot_bypass_max_steps_guardrail() -> None:
-    """StopHook 即使始终要求继续，也不能绕过 max_steps 硬性停机护栏。"""
-    seen_stop_reasons: list[str] = []
+    """P1-16: StopHook 即使始终要求继续，也不能绕过 max_steps，且不留悬空 user 消息或不二次触发。"""
+    seen_stop_reasons: list[tuple[int, str]] = []
 
     def always_continue(ctx: StopContext) -> StopDecision:
-        seen_stop_reasons.append(ctx.stop_reason)
+        seen_stop_reasons.append((ctx.steps, ctx.stop_reason))
         return StopDecision.continue_with("keep going")
 
     hooks = HookRegistry(stop=[always_continue])
@@ -401,14 +401,26 @@ def test_stop_hook_cannot_bypass_max_steps_guardrail() -> None:
             ModelResponse(content="step 2 done"),
         ]
     )
-    agent = BasaltAgent(model=model, hooks=hooks, max_steps=2, system_prompt=None)
+    events: list[AgentEvent] = []
+    agent = BasaltAgent(
+        model=model,
+        hooks=hooks,
+        max_steps=2,
+        event_handler=events.append,
+        system_prompt=None,
+    )
 
     result = agent.run("try stopping")
 
     assert result.stop_reason == "max_steps"
     assert result.steps == 2
     assert result.content == "step 2 done"
-    assert seen_stop_reasons == ["completed", "completed", "max_steps"]
+    assert seen_stop_reasons == [(1, "completed"), (2, "completed")]
+    # 历史末尾必须是 assistant 回复，不得残留悬空 user 反馈
+    assert agent.messages[-1] == {"role": "assistant", "content": "step 2 done"}
+    # 仅第 1 步允许续跑，第 2 步已达上限不得发射 StopHookContinuedEvent
+    continue_events = [e for e in events if isinstance(e, StopHookContinuedEvent)]
+    assert [e.step for e in continue_events] == [1]
 
 
 def test_todo_write_and_todo_stop_hook_enforce_task_completion(tmp_path: Path) -> None:
@@ -1060,3 +1072,27 @@ def test_malformed_tool_call_replays_valid_json_arguments_in_history() -> None:
     replayed_args = replayed_assistant["tool_calls"][0]["function"]["arguments"]
     assert json.loads(replayed_args) == {"_invalid_arguments": '{"command": "echo hi"'}
     assert "invalid JSON arguments" in model.calls[1][0][2]["content"]
+
+
+def test_todo_stop_hook_max_bounces_terminates_when_max_steps_is_none() -> None:
+    """P1-16: max_steps=None 时，TodoStopHook.max_bounces 应防止未完成待办导致死循环。"""
+    from basalt_harness import TodoItem
+
+    store = TodoStore()
+    store.replace([TodoItem(id="1", content="never finished", status="pending")])
+    hooks = HookRegistry(stop=[TodoStopHook(store, max_bounces=2)])
+    model = FakeModel(
+        [
+            ModelResponse(content="attempt 1"),
+            ModelResponse(content="attempt 2"),
+            ModelResponse(content="attempt 3"),
+        ]
+    )
+    agent = BasaltAgent(model=model, hooks=hooks, max_steps=None, system_prompt=None)
+
+    result = agent.run("do task")
+
+    assert result.stop_reason == "completed"
+    assert result.steps == 3
+    assert result.content == "attempt 3"
+    assert agent.messages[-1] == {"role": "assistant", "content": "attempt 3"}

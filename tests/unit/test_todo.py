@@ -115,3 +115,34 @@ def test_todo_stop_hook_allows_empty_or_completed_and_blocks_unfinished() -> Non
 
     store.replace([TodoItem(id="1", content="pending task", status="completed")])
     assert hook(ctx).allow_stop
+
+
+def test_todo_stop_hook_max_bounces_prevents_infinite_loop_and_resets() -> None:
+    """P1-16: TodoStopHook 应校验 max_bounces >= 1，超限后放行并自动重置计数。"""
+    store = TodoStore()
+    with pytest.raises(ValueError, match="max_bounces"):
+        TodoStopHook(store=store, max_bounces=0)
+    with pytest.raises(ValueError, match="max_bounces"):
+        TodoStopHook(store=store, max_bounces=-2)
+    with pytest.raises(ValueError, match="max_bounces"):
+        TodoStopHook(store=store, max_bounces=True)
+
+    store.replace([TodoItem(id="1", content="unfinished", status="pending")])
+    hook = TodoStopHook(store=store, max_bounces=2)
+    ctx_s1 = StopContext(content="try 1", steps=1, stop_reason="completed", messages=())
+    ctx_s2 = StopContext(content="try 2", steps=2, stop_reason="completed", messages=())
+    ctx_s3 = StopContext(content="try 3", steps=3, stop_reason="completed", messages=())
+
+    assert not hook(ctx_s1).allow_stop
+    assert not hook(ctx_s2).allow_stop
+    # 第 3 次触达 max_bounces=2 上限，允许停止并重置计数
+    assert hook(ctx_s3).allow_stop
+
+    # 下一轮运行应重新拥有完整 max_bounces 预算
+    assert not hook(ctx_s1).allow_stop
+    # 遭遇 max_steps 时应立即放行并重置计数
+    ctx_max = StopContext(content="capped", steps=2, stop_reason="max_steps", messages=())
+    assert hook(ctx_max).allow_stop
+    assert not hook(ctx_s1).allow_stop
+    assert not hook(ctx_s2).allow_stop
+    assert hook(ctx_s3).allow_stop

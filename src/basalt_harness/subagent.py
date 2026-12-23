@@ -119,6 +119,16 @@ def _last_non_empty_assistant_text(messages: Sequence[Message]) -> str:
     return ""
 
 
+def _last_assistant_had_tool_calls(messages: Sequence[Message]) -> bool:
+    """判断消息序列中最近一条 assistant 回复是否包含工具调用。"""
+    for msg in reversed(messages):
+        if msg.get("role") != "assistant":
+            continue
+        tool_calls = msg.get("tool_calls")
+        return isinstance(tool_calls, list) and bool(tool_calls)
+    return False
+
+
 def _usage_to_dict(usage: TokenUsage | None) -> dict[str, int] | None:
     """将 TokenUsage 转换为可 JSON 序列化的字典。"""
     if usage is None:
@@ -316,13 +326,37 @@ class SubagentRunner:
                 )
             else:
                 candidates.extend(create_memory_tools(self._memory_manager))
-        candidates.extend(self._extra_tools)
+        # 剥离外部注入的 run_subagent，防止未受深度约束的实例绕过 max_depth
+        filtered_extra_tools = tuple(
+            tool for tool in self._extra_tools if tool.schema.name != "run_subagent"
+        )
+        candidates.extend(filtered_extra_tools)
 
         allow_nested = (
             self._current_depth + 1 < self._max_depth
             and profile.allowed_tools is not None
             and "run_subagent" in profile.allowed_tools
         )
+        if allow_nested:
+            child_runner = SubagentRunner(
+                model=self._model,
+                workspace=self._workspace,
+                profiles=self._profiles,
+                pre_tool_hooks=self._pre_tool_hooks,
+                post_tool_hooks=self._post_tool_hooks,
+                skill_loader=self._skill_loader,
+                memory_manager=self._memory_manager,
+                transcript_dir=self._transcript_dir,
+                compaction_config=self._compaction_config,
+                extra_tools=filtered_extra_tools,
+                max_depth=self._max_depth,
+                current_depth=self._current_depth + 1,
+                event_handler=self._event_handler,
+                environment_manager=self._environment_manager,
+                environment_name=self._environment_name,
+                max_tool_output_chars=self._max_tool_output_chars,
+            )
+            candidates.append(RunSubagentTool(runner=child_runner))
 
         selected: list[Tool] = []
         seen_names: set[str] = set()
@@ -353,11 +387,9 @@ class SubagentRunner:
         content: str,
         messages: Sequence[Message],
     ) -> Path | None:
-        """若配置了 transcript_dir，则惰性建目录并保存子 Agent 完整运行轨迹 JSON。"""
+        """若配置了 transcript_dir，则惰性建目录并保存子 Agent 完整运行轨迹 JSON；磁盘异常时降级返回 None。"""
         if self._transcript_dir is None:
             return None
-        self._transcript_dir.mkdir(parents=True, exist_ok=True)
-        path = self._transcript_dir / f"{subagent_id}.json"
         payload: dict[str, Any] = {
             "subagent_id": subagent_id,
             "profile": profile,
@@ -371,8 +403,15 @@ class SubagentRunner:
             "content": content,
             "messages": [dict(m) for m in messages],
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return path.resolve()
+        try:
+            self._transcript_dir.mkdir(parents=True, exist_ok=True)
+            path = self._transcript_dir / f"{subagent_id}.json"
+            path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            return path.resolve()
+        except OSError:
+            return None
 
     def run(
         self,
@@ -441,20 +480,25 @@ class SubagentRunner:
         final_elapsed = agent_result.elapsed_seconds
         final_messages: list[Message] = [dict(m) for m in agent_result.messages]
 
-        # 触发 max_steps 且最后一步仅发起工具调用导致正文为空时，补一次无工具收尾总结
-        if agent_result.stop_reason == "max_steps" and not final_content.strip():
-            wrapup_content, wrapup_usage, wrapup_elapsed = self._synthesize_max_steps_summary(
-                model=active_model,
-                messages=sub_agent.context_manager.build_messages(),
-                raw_messages=final_messages,
+        # 触发 max_steps 且无正文或最后一步仍发起工具调用（含过程旁白）时，补一次无工具收尾总结
+        if agent_result.stop_reason == "max_steps" and (
+            not final_content.strip() or _last_assistant_had_tool_calls(final_messages)
+        ):
+            wrapup_content, wrapup_usage, wrapup_elapsed, synthesized = (
+                self._synthesize_max_steps_summary(
+                    model=active_model,
+                    messages=sub_agent.context_manager.build_messages(),
+                    raw_messages=final_messages,
+                )
             )
             final_elapsed += wrapup_elapsed
             if wrapup_usage is not None:
                 final_usage = wrapup_usage if final_usage is None else final_usage.add(wrapup_usage)
             if wrapup_content:
                 final_content = wrapup_content
-                final_messages.append({"role": "user", "content": _MAX_STEPS_WRAPUP_PROMPT})
-                final_messages.append({"role": "assistant", "content": wrapup_content})
+                if synthesized:
+                    final_messages.append({"role": "user", "content": _MAX_STEPS_WRAPUP_PROMPT})
+                    final_messages.append({"role": "assistant", "content": wrapup_content})
 
         subagent_id = _make_subagent_id(selected.name)
         transcript_path = self._write_transcript(
@@ -491,8 +535,8 @@ class SubagentRunner:
         model: Model,
         messages: Sequence[Message],
         raw_messages: Sequence[Message],
-    ) -> tuple[str, TokenUsage | None, float]:
-        """当子 Agent 触达 max_steps 且无正文输出时，尝试无工具收尾摘要，失败则回退最近助手文本。"""
+    ) -> tuple[str, TokenUsage | None, float, bool]:
+        """当子 Agent 触达 max_steps 时尝试无工具收尾摘要，失败则回退最近助手文本。"""
         wrapup_messages = [
             *(dict(m) for m in messages),
             {"role": "user", "content": _MAX_STEPS_WRAPUP_PROMPT},
@@ -500,9 +544,9 @@ class SubagentRunner:
         started = time.perf_counter()
         try:
             response = model.generate(wrapup_messages, tools=())
-        except ModelError:
+        except Exception:
             elapsed = time.perf_counter() - started
-            return _last_non_empty_assistant_text(raw_messages), None, elapsed
+            return _last_non_empty_assistant_text(raw_messages), None, elapsed, False
 
         elapsed = (
             response.elapsed_seconds
@@ -511,8 +555,8 @@ class SubagentRunner:
         )
         summary = (response.content or "").strip()
         if summary:
-            return summary, response.usage, elapsed
-        return _last_non_empty_assistant_text(raw_messages), response.usage, elapsed
+            return summary, response.usage, elapsed, True
+        return _last_non_empty_assistant_text(raw_messages), response.usage, elapsed, False
 
 
 def _build_run_subagent_schema(runner: SubagentRunner) -> ToolSchema:

@@ -517,11 +517,13 @@ class TerminalDisplay:
         self._write_line(text)
 
     def render_warning(self, text: str) -> None:
-        """输出警告提示。"""
+        """输出警告提示（先停止可能仍在运行的实时旋转动画）。"""
+        self.stop_spinner()
         self._write_line(self.style.yellow(f"⚠ {text}"))
 
     def render_error(self, text: str) -> None:
-        """输出错误提示。"""
+        """输出错误提示（先停止可能仍在运行的实时旋转动画）。"""
+        self.stop_spinner()
         self._write_line(self.style.red(f"✗ {text}"))
 
     def render_help(self) -> None:

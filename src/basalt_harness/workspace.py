@@ -98,6 +98,30 @@ def _cleanup_empty_parents(path: Path, stop_at: Path) -> None:
         current = current.parent
 
 
+def _prepare_path_for_file_write(file_path: Path, root: Path) -> None:
+    """写入文件前清理路径上的类型冲突（如父级同名文件或目标同名目录/符号链接）。"""
+    rel = file_path.relative_to(root)
+    current = root
+    for part in rel.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            try:
+                resolved = current.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise WorkspaceError(f"Failed to resolve symlink '{current}': {exc}") from exc
+            if not resolved.is_relative_to(root):
+                raise WorkspaceError(f"Refusing to traverse escaping symlink: '{current}'.")
+            current.unlink()
+        elif current.exists() and not current.is_dir():
+            current.unlink()
+
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    if file_path.is_symlink():
+        file_path.unlink()
+    elif file_path.is_dir():
+        shutil.rmtree(file_path)
+
+
 def _run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """在指定目录运行 git 子命令并返回结果。"""
     return subprocess.run(
@@ -247,13 +271,14 @@ class Workspace:
         self._snapshots: list[WorkspaceSnapshot] = []
         self._snapshot_map: dict[str, WorkspaceSnapshot] = {}
         self._snapshot_seq = 0
+        self._worktree_dir: Path | None = None
 
         if mode == "direct":
             self._root = source_root
         elif mode == "copy":
             self._root = self._create_copy_workspace(source_root, ignore_dirs)
         else:
-            self._root = self._create_worktree_workspace(source_root)
+            self._root, self._worktree_dir = self._create_worktree_workspace(source_root)
 
         if auto_baseline:
             self.snapshot(label="baseline")
@@ -309,12 +334,24 @@ class Workspace:
         return tmp_dir
 
     @staticmethod
-    def _create_worktree_workspace(source_root: Path) -> Path:
-        """基于 Git HEAD 创建独立分离头 worktree 工作目录。"""
+    def _create_worktree_workspace(source_root: Path) -> tuple[Path, Path]:
+        """基于 Git HEAD 创建独立分离头 worktree 工作目录；若源路径为子目录则对齐对应前缀。"""
         if not _is_git_repo_with_head(source_root):
             raise WorkspaceError(
                 f"Cannot create git worktree: '{source_root}' is not a git repository with a valid HEAD commit."
             )
+
+        try:
+            prefix_proc = _run_git(
+                source_root, "-c", "core.quotepath=false", "rev-parse", "--show-prefix"
+            )
+        except OSError as exc:
+            raise WorkspaceError(f"Failed to resolve git repository prefix: {exc}") from exc
+        if prefix_proc.returncode != 0:
+            detail = (prefix_proc.stderr or prefix_proc.stdout).strip()
+            raise WorkspaceError(f"Failed to resolve git repository prefix: {detail}")
+        rel_prefix = prefix_proc.stdout.strip().strip("/")
+
         tmp_parent = Path(tempfile.mkdtemp(prefix="basalt-ws-wt-")).resolve()
         worktree_dir = tmp_parent / "tree"
         try:
@@ -334,7 +371,25 @@ class Workspace:
             shutil.rmtree(tmp_parent, ignore_errors=True)
             detail = (proc.stderr or proc.stdout).strip()
             raise WorkspaceError(f"Failed to create git worktree: {detail}")
-        return worktree_dir.resolve()
+
+        resolved_wt = worktree_dir.resolve()
+        if not rel_prefix:
+            return resolved_wt, resolved_wt
+
+        scoped_root = (resolved_wt / rel_prefix).resolve()
+        if (
+            not scoped_root.is_relative_to(resolved_wt)
+            or not scoped_root.exists()
+            or not scoped_root.is_dir()
+        ):
+            with contextlib.suppress(OSError):
+                _run_git(source_root, "worktree", "remove", "--force", str(resolved_wt))
+                _run_git(source_root, "worktree", "prune")
+            shutil.rmtree(tmp_parent, ignore_errors=True)
+            raise WorkspaceError(
+                f"Cannot create git worktree: subdirectory '{rel_prefix}' does not exist in HEAD."
+            )
+        return scoped_root, resolved_wt
 
     @property
     def root(self) -> Path:
@@ -450,15 +505,45 @@ class Workspace:
         return target
 
     def delete_file(self, path: str | Path) -> bool:
-        """安全删除工作区内指定文件；不存在时返回 False。"""
+        """安全删除工作区内指定文件（或工作区内符号链接本身，绝不误删链接目标）；不存在时返回 False。"""
         self._ensure_open()
-        target = self.resolve_path(path)
-        if not target.exists():
+        if isinstance(path, str) and not path.strip():
+            raise WorkspaceError("Path must be non-empty.")
+
+        candidate = Path(path).expanduser()
+        raw_target = candidate if candidate.is_absolute() else (self._root / candidate)
+        norm_target = Path(os.path.normpath(str(raw_target)))
+
+        if norm_target == self._root:
+            raise WorkspaceError(f"Path is not a regular file: '{self._root}'.")
+
+        resolved_parent = norm_target.parent.resolve()
+        if not resolved_parent.is_relative_to(self._root):
+            if not norm_target.is_symlink() and norm_target.resolve() == self._root:
+                raise WorkspaceError(f"Path is not a regular file: '{self._root}'.")
+            raise WorkspaceError(f"Path '{path}' escapes workspace '{self._root}'.")
+
+        link_path = resolved_parent / norm_target.name
+        if link_path == self._root:
+            raise WorkspaceError(f"Path is not a regular file: '{self._root}'.")
+
+        if link_path.is_symlink():
+            try:
+                resolved_target = link_path.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise WorkspaceError(f"Failed to resolve symlink '{path}': {exc}") from exc
+            if not resolved_target.is_relative_to(self._root):
+                raise WorkspaceError(f"Path '{path}' escapes workspace '{self._root}'.")
+            link_path.unlink()
+            _cleanup_empty_parents(link_path, self._root)
+            return True
+
+        if not link_path.exists():
             return False
-        if not target.is_file():
-            raise WorkspaceError(f"Path is not a regular file: '{target}'.")
-        target.unlink()
-        _cleanup_empty_parents(target, self._root)
+        if not link_path.is_file():
+            raise WorkspaceError(f"Path is not a regular file: '{link_path}'.")
+        link_path.unlink()
+        _cleanup_empty_parents(link_path, self._root)
         return True
 
     def snapshot(self, label: str = "") -> WorkspaceSnapshot:
@@ -584,18 +669,40 @@ class Workspace:
                 f"max_snapshot_file_bytes and have no stored content: {listed}."
             )
 
+        # 先删除新增文件并清理空父目录，再写回基线文件，避免文件/目录同名互换触发 IsADirectoryError
         for change in undone.changes:
+            if change.kind != "added":
+                continue
             file_path = self._root / change.path
+            if file_path.is_symlink() or file_path.is_file():
+                file_path.unlink()
+                _cleanup_empty_parents(file_path, self._root)
+            elif file_path.is_dir():
+                shutil.rmtree(file_path)
+                _cleanup_empty_parents(file_path, self._root)
+
+        for change in undone.changes:
             if change.kind == "added":
-                if file_path.is_file():
-                    file_path.unlink()
-                    _cleanup_empty_parents(file_path, self._root)
-            else:
-                original = target.files[change.path]
-                file_path.parent.mkdir(parents=True, exist_ok=True)
-                file_path.write_bytes(original)
+                continue
+            file_path = self._root / change.path
+            original = target.files[change.path]
+            _prepare_path_for_file_write(file_path, self._root)
+            file_path.write_bytes(original)
 
         return undone
+
+    def _resolve_source_target(self, rel_path: str) -> Path:
+        """校验合回目标路径严格位于 source_root 内部且不通过越界符号链接逃逸。"""
+        norm = Path(os.path.normpath(str(self._source_root / rel_path)))
+        if not norm.is_relative_to(self._source_root) or norm == self._source_root:
+            raise WorkspaceError(f"Refusing to write outside source workspace: '{rel_path}'.")
+        try:
+            resolved = norm.resolve()
+        except OSError:
+            resolved = norm
+        if not resolved.is_relative_to(self._source_root):
+            raise WorkspaceError(f"Refusing to write outside source workspace: '{rel_path}'.")
+        return norm
 
     def apply_to_source(self) -> WorkspaceDiff:
         """将隔离副本相对基线的改动精确合回 `source_root`（仅隔离模式可用）。"""
@@ -604,21 +711,25 @@ class Workspace:
             raise WorkspaceError("apply_to_source() is only available for isolated workspaces.")
         ws_diff = self.diff()
 
-        for change in ws_diff.changes:
-            src_target = (self._source_root / change.path).resolve()
-            if not src_target.is_relative_to(self._source_root):
-                raise WorkspaceError(
-                    f"Refusing to write outside source workspace: '{change.path}'."
-                )
+        resolved_targets = [
+            (change, self._resolve_source_target(change.path)) for change in ws_diff.changes
+        ]
+
+        # 先处理删除再处理写入，避免文件与同名目录互换时触发 IsADirectoryError
+        for change, src_target in resolved_targets:
+            if change.kind != "deleted":
+                continue
+            if src_target.is_symlink() or src_target.is_file():
+                src_target.unlink()
+                _cleanup_empty_parents(src_target, self._source_root)
+
+        for change, src_target in resolved_targets:
             if change.kind == "deleted":
-                if src_target.is_file():
-                    src_target.unlink()
-                    _cleanup_empty_parents(src_target, self._source_root)
-            else:
-                src_file = self._root / change.path
-                src_target.parent.mkdir(parents=True, exist_ok=True)
-                with src_file.open("rb") as src_fh, src_target.open("wb") as dst_fh:
-                    shutil.copyfileobj(src_fh, dst_fh, length=_HASH_CHUNK_BYTES)
+                continue
+            src_file = self._root / change.path
+            _prepare_path_for_file_write(src_target, self._source_root)
+            with src_file.open("rb") as src_fh, src_target.open("wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh, length=_HASH_CHUNK_BYTES)
 
         return ws_diff
 
@@ -638,15 +749,16 @@ class Workspace:
             shutil.rmtree(self._root, ignore_errors=True)
             return
 
-        # worktree 模式：优先通过 git worktree remove 清理元数据，再兜底删临时父目录
+        # worktree 模式：始终针对完整 worktree 根目录执行 remove 与临时父目录清理
+        wt_dir = self._worktree_dir if self._worktree_dir is not None else self._root
         with contextlib.suppress(OSError):
-            _run_git(self._source_root, "worktree", "remove", "--force", str(self._root))
+            _run_git(self._source_root, "worktree", "remove", "--force", str(wt_dir))
             _run_git(self._source_root, "worktree", "prune")
-        parent_dir = self._root.parent
+        parent_dir = wt_dir.parent
         if parent_dir.name.startswith("basalt-ws-wt-"):
             shutil.rmtree(parent_dir, ignore_errors=True)
-        elif self._root.exists():
-            shutil.rmtree(self._root, ignore_errors=True)
+        elif wt_dir.exists():
+            shutil.rmtree(wt_dir, ignore_errors=True)
 
     def __enter__(self) -> "Workspace":
         return self

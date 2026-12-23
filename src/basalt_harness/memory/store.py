@@ -719,23 +719,18 @@ def _serialize_record(record: MemoryRecord) -> str:
 
 
 def _read_record_from_file(file_path: Path, *, default_scope: MemoryScope) -> MemoryRecord:
-    """从单个 Markdown 文件容错读取记忆记录（兼容无 frontmatter 的手写笔记）。"""
+    """从单个 Markdown 文件容错读取记忆记录（强制以物理目录作用域与合法文件名 stem 为准）。"""
     raw_text = file_path.read_text(encoding="utf-8")
     meta, body = _parse_frontmatter(raw_text)
     content = body.strip()
 
-    raw_id = _unquote_scalar(meta.get("id", "")) or file_path.stem
-    record_id = raw_id.strip() or file_path.stem
+    # 强制以文件名 stem 作为规范 ID、以所在目录作为规范 scope，避免手写 frontmatter 伪造或失配
+    record_id = validate_memory_id(file_path.stem)
     raw_title = _unquote_scalar(meta.get("title", ""))
-    title = raw_title.strip() or derive_summary(content, max_chars=80) or file_path.stem
+    title = raw_title.strip() or derive_summary(content, max_chars=80) or record_id
 
     kind = _narrow_kind(_unquote_scalar(meta.get("kind", "")))
-    raw_scope = _unquote_scalar(meta.get("scope", "")).strip().lower()
-    scope: MemoryScope = (
-        "user"
-        if raw_scope == "user"
-        else ("workspace" if raw_scope == "workspace" else default_scope)
-    )
+    scope: MemoryScope = default_scope
     summary = _unquote_scalar(meta.get("summary", "")).strip() or derive_summary(content)
     tags = _parse_tags(meta.get("tags", ""))
     keywords = _parse_tags(meta.get("keywords", ""))
@@ -863,17 +858,20 @@ def _index_entry_to_meta(
     keywords = tuple(str(k) for k in raw_keywords) if isinstance(raw_keywords, list) else ()
     raw_exts = raw.get("extensions", [])
     extensions = tuple(sorted(str(e) for e in raw_exts)) if isinstance(raw_exts, list) else ()
+    try:
+        canonical_id = validate_memory_id(file_path.stem)
+    except ValueError:
+        return None
+    if rec_id.strip() != canonical_id:
+        return None
     raw_scope = str(raw.get("scope") or "").strip().lower()
-    scope: MemoryScope = (
-        "user"
-        if raw_scope == "user"
-        else ("workspace" if raw_scope == "workspace" else default_scope)
-    )
+    if raw_scope != default_scope:
+        return None
     meta = MemoryMeta(
-        id=rec_id.strip(),
+        id=canonical_id,
         title=title,
         kind=_narrow_kind(str(raw.get("kind") or "")),
-        scope=scope,
+        scope=default_scope,
         summary=str(raw.get("summary") or ""),
         tags=tags,
         keywords=keywords,
@@ -964,8 +962,9 @@ class MarkdownMemoryStore:
                     stem = entry.get("file_stem") or entry.get("id")
                     if not isinstance(stem, str) or not stem.strip():
                         continue
-                    stem_clean = stem.strip()
-                    if "/" in stem_clean or "\\" in stem_clean or ".." in stem_clean:
+                    try:
+                        stem_clean = validate_memory_id(stem)
+                    except ValueError:
                         continue
                     parsed = _index_entry_to_meta(
                         entry,
@@ -1028,7 +1027,7 @@ class MarkdownMemoryStore:
 
         try:
             record = _read_record_from_file(resolved, default_scope=default_scope)
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError, ValueError):
             self._file_cache.pop(resolved, None)
             return None
 
@@ -1087,9 +1086,13 @@ class MarkdownMemoryStore:
                         name = entry.name
                         if (
                             name.startswith(".")
-                            or not name.lower().endswith(".md")
+                            or not name.endswith(".md")
                             or name.lower() == "readme.md"
                         ):
+                            continue
+                        try:
+                            stem = validate_memory_id(Path(name).stem)
+                        except ValueError:
                             continue
                         entry_path = Path(entry.path)
                         if not _is_within_directory(entry_path, directory):
@@ -1101,7 +1104,6 @@ class MarkdownMemoryStore:
                         except OSError:
                             continue
 
-                        stem = Path(name).stem
                         resolved = entry_path.resolve()
                         stamp = (stat_result.st_mtime_ns, stat_result.st_size)
                         ext_names = _scan_extensions_dir(directory / stem, root_dir=directory)
@@ -1111,6 +1113,8 @@ class MarkdownMemoryStore:
                             cached is not None
                             and cached[0] == stamp
                             and cached[1].extensions == ext_names
+                            and cached[1].id == stem
+                            and cached[1].scope == current_scope
                         ):
                             meta = cached[1]
                         else:

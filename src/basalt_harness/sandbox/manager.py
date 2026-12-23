@@ -182,19 +182,20 @@ class EnvironmentManager:
         if not env.is_started:
             try:
                 env.start(effective_config)
-                for setup_cmd in effective_config.setup_commands:
-                    setup_request = ExecutionRequest(
-                        command=setup_cmd,
-                        env=effective_config.env,
-                        timeout=effective_config.default_timeout,
-                    )
-                    setup_result = env.execute(setup_request)
-                    if not setup_result.ok:
-                        details = setup_result.format_output(max_output_chars=1_000)
-                        raise SandboxEnvironmentError(
-                            f"Setup command failed in environment '{entry.name}': "
-                            f"{setup_cmd}\n{details}"
+                if not getattr(env, "handles_setup_commands", False):
+                    for setup_cmd in effective_config.setup_commands:
+                        setup_request = ExecutionRequest(
+                            command=setup_cmd,
+                            env=effective_config.env,
+                            timeout=effective_config.default_timeout,
                         )
+                        setup_result = env.execute(setup_request)
+                        if not setup_result.ok:
+                            details = setup_result.format_output(max_output_chars=1_000)
+                            raise SandboxEnvironmentError(
+                                f"Setup command failed in environment '{entry.name}': "
+                                f"{setup_cmd}\n{details}"
+                            )
             except SandboxEnvironmentError:
                 with contextlib.suppress(Exception):
                     env.close()

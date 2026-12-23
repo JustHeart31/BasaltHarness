@@ -21,7 +21,7 @@ from basalt_harness.memory.manager import MemoryManager
 from basalt_harness.protocols import Model, Tool
 from basalt_harness.skills import SkillLoader
 from basalt_harness.tools.handler import ToolHandler
-from basalt_harness.types import AgentResult, Message, TokenUsage
+from basalt_harness.types import AgentResult, Message, StopReason, TokenUsage
 
 DEFAULT_MAX_STEPS = 50
 DEFAULT_SYSTEM_PROMPT = (
@@ -200,6 +200,7 @@ class BasaltAgent:
 
                 # 终止条件：LLM 不再发起工具调用，并经由 StopHook 确认允许停止
                 if not response.tool_calls:
+                    final_stop_reason: StopReason = "completed"
                     if self.hooks is not None:
                         stop_decision = self.hooks.run_stop(
                             StopContext(
@@ -210,17 +211,21 @@ class BasaltAgent:
                             )
                         )
                         if not stop_decision.allow_stop:
-                            feedback = stop_decision.feedback or ""
-                            emit(StopHookContinuedEvent(step=steps, feedback=feedback))
-                            pending_user_snapshot = [
-                                dict(msg) for msg in self.context_manager.messages
-                            ]
-                            self.context_manager.add_user(feedback)
-                            continue
+                            if self.max_steps is not None and steps >= self.max_steps:
+                                # 已达 max_steps 硬护栏：不再追加悬空 user 反馈，也不二次触发 run_stop(max_steps)
+                                final_stop_reason = "max_steps"
+                            else:
+                                feedback = stop_decision.feedback or ""
+                                emit(StopHookContinuedEvent(step=steps, feedback=feedback))
+                                pending_user_snapshot = [
+                                    dict(msg) for msg in self.context_manager.messages
+                                ]
+                                self.context_manager.add_user(feedback)
+                                continue
                     result = AgentResult(
                         content=last_content,
                         steps=steps,
-                        stop_reason="completed",
+                        stop_reason=final_stop_reason,
                         tool_call_count=tool_call_count,
                         messages=self.context_manager.messages,
                         elapsed_seconds=time.perf_counter() - run_start,

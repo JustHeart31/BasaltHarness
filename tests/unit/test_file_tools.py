@@ -357,3 +357,70 @@ def test_cli_default_without_cwd_enforces_workspace_boundary(
         assert "escapes workspace" in content
         assert "DO_NOT_LEAK" not in content
     assert outside_secret.read_text(encoding="utf-8") == "DO_NOT_LEAK\n"
+
+
+def test_read_and_edit_file_enforce_max_file_size_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """P1-17: ReadFileTool 与 EditFileTool 应拒绝超出大小上限的超大文件，防止 OOM。"""
+    import basalt_harness.tools.files as files_mod
+
+    huge = tmp_path / "huge.txt"
+    huge.write_text("A" * 1024, encoding="utf-8")
+    monkeypatch.setattr(files_mod, "_MAX_READ_FILE_BYTES", 256)
+
+    reader = ReadFileTool(workspace=tmp_path)
+    editor = EditFileTool(workspace=tmp_path)
+
+    read_out = reader.execute({"path": "huge.txt"})
+    assert "too large to read" in read_out
+    edit_out = editor.execute({"path": "huge.txt", "old_text": "AAA", "new_text": "BBB"})
+    assert "too large to read" in edit_out
+
+    # 边界以内正常读写
+    small = tmp_path / "small.txt"
+    small.write_text("hello world\n", encoding="utf-8")
+    assert "1: hello world" in reader.execute({"path": "small.txt"})
+    assert "Replaced 1 occurrence" in editor.execute(
+        {"path": "small.txt", "old_text": "world", "new_text": "basalt"}
+    )
+
+
+def test_search_files_guards_against_redos_while_allowing_normal_regex(tmp_path: Path) -> None:
+    """P1-17: SearchFilesTool 应拦截明显 ReDoS 与超长正则，同时允许常见合法工程正则。"""
+    import time
+
+    target = tmp_path / "sample.py"
+    target.write_text(
+        "def compute_ip():\n"
+        "    # TODO(alice): validate 192.168.1.10 and foobar\n"
+        f"    payload = '{'a' * 60}!'\n",
+        encoding="utf-8",
+    )
+    searcher = SearchFilesTool(workspace=tmp_path)
+
+    unsafe_patterns = (
+        "(a+)+$",
+        "(a*)*$",
+        "([a-z]+)+$",
+        "(a|aa)+$",
+        r"(\w+\s?)+$",
+        "(.*a){20}",
+        "a.*a.*a.*a.*b",
+        r"(a+)\1+",
+        "a" * 501,
+    )
+    started = time.monotonic()
+    for pat in unsafe_patterns:
+        out = searcher.execute({"pattern": pat, "is_regex": True})
+        assert out.startswith("Error:"), f"Expected unsafe regex to be rejected: {pat} -> {out}"
+    assert time.monotonic() - started < 1.0
+
+    # 常见合法工程正则应继续正常工作
+    assert "sample.py:1:" in searcher.execute({"pattern": r"def\s+\w+\(\):", "is_regex": True})
+    assert "sample.py:2:" in searcher.execute(
+        {"pattern": r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "is_regex": True}
+    )
+    assert "sample.py:2:" in searcher.execute({"pattern": r"TODO\([^)]+\):", "is_regex": True})
+    assert "sample.py:2:" in searcher.execute({"pattern": r"(?:foo|bar)+", "is_regex": True})

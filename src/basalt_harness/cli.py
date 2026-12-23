@@ -10,6 +10,7 @@ from pathlib import Path
 
 from basalt_harness.agent import DEFAULT_MAX_STEPS, DEFAULT_SYSTEM_PROMPT, BasaltAgent
 from basalt_harness.compaction import CompactionConfig, ContextCompactor
+from basalt_harness.context import ContextManager
 from basalt_harness.display import ColorMode, DisplayConfig, TerminalDisplay
 from basalt_harness.hooks import (
     HookRegistry,
@@ -60,6 +61,20 @@ def _parse_color_mode(raw: str) -> ColorMode:
     if raw == "never":
         return "never"
     return "auto"
+
+
+def _sync_memory_pinned_constraints(
+    context_manager: ContextManager,
+    memory_manager: MemoryManager,
+) -> None:
+    """将 MemoryManager 的置顶记忆同步到 ContextManager（补齐新置顶、移除已删除/取消置顶）。"""
+    desired = memory_manager.pinned_constraints()
+    desired_set = set(desired)
+    for existing in context_manager.pinned_constraints:
+        if existing.startswith("[memory:") and existing not in desired_set:
+            context_manager.unpin_constraint(existing)
+    for constraint in desired:
+        context_manager.pin_constraint(constraint)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -140,106 +155,131 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     display = TerminalDisplay(display_config, stream=sys.stdout)
 
+    if args.max_steps <= 0:
+        display.render_error("--max-steps must be a positive integer.")
+        return 1
+
+    try:
+        workspace = (args.cwd or Path.cwd()).expanduser().resolve()
+    except OSError as exc:
+        display.render_error(f"Invalid --cwd path: {exc}")
+        return 1
+    if args.cwd is not None:
+        if not workspace.exists():
+            display.render_error(f"--cwd directory does not exist: {workspace}")
+            return 1
+        if not workspace.is_dir():
+            display.render_error(f"--cwd path is not a directory: {workspace}")
+            return 1
+
     try:
         model = OpenAICompatModel.from_env(_model_environment())
-    except (ModelError, OSError, UnicodeError) as exc:
+    except (ModelError, ValueError, OSError) as exc:
         display.render_error(str(exc))
         return 1
 
     todo_store = TodoStore()
-    workspace = (args.cwd or Path.cwd()).expanduser().resolve()
 
-    skill_dirs = args.skills_dir if args.skills_dir is not None else [workspace / "skills"]
-    candidate_loader = SkillLoader(directories=skill_dirs)
-    active_skill_loader = (
-        candidate_loader
-        if (args.skills_dir is not None or candidate_loader.list_skills())
-        else None
-    )
-
-    memory_manager: MemoryManager | None = None
-    if not args.no_memory:
-        user_memory_dir = Path.home() / ".config" / "basalt-harness" / "memory"
-        workspace_memory_dir = (
-            args.memory_dir.expanduser().resolve()
-            if args.memory_dir is not None
-            else workspace / ".basalt" / "memory"
+    try:
+        skill_dirs = args.skills_dir if args.skills_dir is not None else [workspace / "skills"]
+        candidate_loader = SkillLoader(directories=skill_dirs)
+        active_skill_loader = (
+            candidate_loader
+            if (args.skills_dir is not None or candidate_loader.list_skills())
+            else None
         )
-        memory_store = MarkdownMemoryStore(
-            user_dir=user_memory_dir,
-            workspace_dir=workspace_memory_dir,
+
+        memory_manager: MemoryManager | None = None
+        if not args.no_memory:
+            user_memory_dir = Path.home() / ".config" / "basalt-harness" / "memory"
+            workspace_memory_dir = (
+                args.memory_dir.expanduser().resolve()
+                if args.memory_dir is not None
+                else workspace / ".basalt" / "memory"
+            )
+            memory_store = MarkdownMemoryStore(
+                user_dir=user_memory_dir,
+                workspace_dir=workspace_memory_dir,
+            )
+            memory_manager = MemoryManager(store=memory_store)
+
+        compaction_config = CompactionConfig(transcript_dir=workspace / ".transcripts")
+        # 启用 ContextCompactor 时放宽工具与 PostToolHook 硬截断上限，
+        # 让超大单条输出流向 Step 1 (tool_result_budget) 无损落盘至 .transcripts/
+        compactor_tool_ceiling = max(12_000, compaction_config.tool_result_max_chars * 4)
+
+        hooks = HookRegistry(
+            pre_tool=[PermissionPreToolHook()],
+            post_tool=[OutputFormatPostToolHook(max_chars=compactor_tool_ceiling)],
+            stop=[TodoStopHook(todo_store)],
         )
-        memory_manager = MemoryManager(store=memory_store)
+        environment_manager = EnvironmentManager(base_config=EnvironmentConfig(workspace=workspace))
+        environment_manager.register_factory(
+            "session",
+            SessionLocalEnvironment,
+            default=(args.env == "session"),
+        )
+        environment_manager.register_factory(
+            "local",
+            LocalEnvironment,
+            default=(args.env == "local"),
+        )
+    except (WorkspaceError, ValueError, OSError) as exc:
+        display.render_error(str(exc))
+        return 1
 
-    compaction_config = CompactionConfig(transcript_dir=workspace / ".transcripts")
-    # 启用 ContextCompactor 时放宽工具与 PostToolHook 硬截断上限，
-    # 让超大单条输出流向 Step 1 (tool_result_budget) 无损落盘至 .transcripts/
-    compactor_tool_ceiling = max(12_000, compaction_config.tool_result_max_chars * 4)
-
-    hooks = HookRegistry(
-        pre_tool=[PermissionPreToolHook()],
-        post_tool=[OutputFormatPostToolHook(max_chars=compactor_tool_ceiling)],
-        stop=[TodoStopHook(todo_store)],
-    )
-    environment_manager = EnvironmentManager(base_config=EnvironmentConfig(workspace=workspace))
-    environment_manager.register_factory(
-        "session",
-        SessionLocalEnvironment,
-        default=(args.env == "session"),
-    )
-    environment_manager.register_factory(
-        "local",
-        LocalEnvironment,
-        default=(args.env == "local"),
-    )
     with environment_manager:
-        subagent_runner: SubagentRunner | None = None
-        if not args.no_subagent:
-            subagent_runner = SubagentRunner(
-                model=model,
+        try:
+            subagent_runner: SubagentRunner | None = None
+            if not args.no_subagent:
+                subagent_runner = SubagentRunner(
+                    model=model,
+                    workspace=workspace,
+                    pre_tool_hooks=hooks.pre_tool_hooks,
+                    post_tool_hooks=hooks.post_tool_hooks,
+                    skill_loader=active_skill_loader,
+                    memory_manager=memory_manager,
+                    transcript_dir=workspace / ".transcripts",
+                    compaction_config=compaction_config,
+                    environment_manager=environment_manager,
+                    # 子 Agent 固定走无状态 local，避免 cd/export 污染主 Agent 的有状态终端
+                    environment_name="local",
+                    max_tool_output_chars=compactor_tool_ceiling,
+                )
+            tool_handler = create_default_tool_handler(
                 workspace=workspace,
-                pre_tool_hooks=hooks.pre_tool_hooks,
-                post_tool_hooks=hooks.post_tool_hooks,
+                hooks=hooks,
+                todo_store=todo_store,
                 skill_loader=active_skill_loader,
                 memory_manager=memory_manager,
-                transcript_dir=workspace / ".transcripts",
-                compaction_config=compaction_config,
+                subagent_runner=subagent_runner,
                 environment_manager=environment_manager,
-                # 子 Agent 固定走无状态 local，避免 cd/export 污染主 Agent 的有状态终端
-                environment_name="local",
                 max_tool_output_chars=compactor_tool_ceiling,
             )
-        tool_handler = create_default_tool_handler(
-            workspace=workspace,
-            hooks=hooks,
-            todo_store=todo_store,
-            skill_loader=active_skill_loader,
-            memory_manager=memory_manager,
-            subagent_runner=subagent_runner,
-            environment_manager=environment_manager,
-            max_tool_output_chars=compactor_tool_ceiling,
-        )
-        compactor = ContextCompactor(compaction_config)
-        session_note = (
-            "\nThe bash tool runs in a persistent shell session: working directory (cd) "
-            "and exported environment variables persist across calls."
-            if args.env == "session"
-            else ""
-        )
-        agent = BasaltAgent(
-            model=model,
-            system_prompt=(
-                DEFAULT_SYSTEM_PROMPT
-                + "\nBash and file tools share the workspace root. Use relative paths from there."
-                + session_note
-            ),
-            tool_handler=tool_handler,
-            skill_loader=active_skill_loader,
-            memory_manager=memory_manager,
-            event_handler=display,
-            compactor=compactor,
-            max_steps=args.max_steps,
-        )
+            compactor = ContextCompactor(compaction_config)
+            session_note = (
+                "\nThe bash tool runs in a persistent shell session: working directory (cd) "
+                "and exported environment variables persist across calls."
+                if args.env == "session"
+                else ""
+            )
+            agent = BasaltAgent(
+                model=model,
+                system_prompt=(
+                    DEFAULT_SYSTEM_PROMPT
+                    + "\nBash and file tools share the workspace root. Use relative paths from there."
+                    + session_note
+                ),
+                tool_handler=tool_handler,
+                skill_loader=active_skill_loader,
+                memory_manager=memory_manager,
+                event_handler=display,
+                compactor=compactor,
+                max_steps=args.max_steps,
+            )
+        except (WorkspaceError, ValueError, OSError) as exc:
+            display.render_error(str(exc))
+            return 1
 
         if args.prompt:
             memory_resolution = resolve_memory_slash_command(args.prompt, memory_manager)
@@ -262,22 +302,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 result = agent.run(resolution.text)
             except ModelError as exc:
+                display.stop_spinner()
                 display.render_error(str(exc))
                 return 1
             except KeyboardInterrupt:
+                display.stop_spinner()
                 display.render_warning("Interrupted.")
                 return 1
             finally:
                 display.stop_spinner()
             return 0 if result.stop_reason == "completed" else 1
 
+        try:
+            workspace_state = Workspace(workspace, mode="direct")
+            skill_count = (
+                len(active_skill_loader.list_skills()) if active_skill_loader is not None else 0
+            )
+            memory_count = len(memory_manager.list_metas()) if memory_manager is not None else 0
+        except (WorkspaceError, ValueError, OSError) as exc:
+            display.render_error(str(exc))
+            return 1
+
         with contextlib.suppress(ImportError):
             importlib.import_module("readline")
 
-        skill_count = (
-            len(active_skill_loader.list_skills()) if active_skill_loader is not None else 0
-        )
-        memory_count = len(memory_manager.list_metas()) if memory_manager is not None else 0
         display.render_banner(
             model_name=model.model,
             workspace=workspace,
@@ -286,7 +334,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             memory_count=memory_count,
         )
 
-        workspace_state = Workspace(workspace, mode="direct")
         turns = 0
         total_steps = 0
         total_tool_calls = 0
@@ -368,14 +415,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if memory_resolution.is_error:
                     display.render_error(memory_resolution.text)
                 else:
-                    if (
-                        memory_manager is not None
-                        and memory_resolution.saved_record is not None
-                        and memory_resolution.saved_record.pinned
-                    ):
-                        agent.context_manager.pin_constraint(
-                            memory_manager.format_pinned_constraint(memory_resolution.saved_record)
-                        )
+                    if memory_manager is not None:
+                        _sync_memory_pinned_constraints(agent.context_manager, memory_manager)
                     display.render_info(memory_resolution.text)
                 continue
 
@@ -392,9 +433,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 result = agent.run(resolution.text)
             except ModelError as exc:
+                display.stop_spinner()
                 display.render_error(str(exc))
                 continue
             except KeyboardInterrupt:
+                display.stop_spinner()
                 display.render_warning("Interrupted.")
                 continue
             finally:

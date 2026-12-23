@@ -310,3 +310,28 @@ def test_close_rebuilds_factory_and_aggregates_close_errors() -> None:
         manager.close_all()
     assert "bad-b" in str(exc_info.value)
     assert created[1].close_count == 1
+
+
+def test_manager_skips_duplicate_setup_commands_when_environment_handles_them(
+    tmp_path: Path,
+) -> None:
+    """当环境声明 handles_setup_commands=True 时，EnvironmentManager.acquire 不重复执行 setup_commands。"""
+
+    class _SelfSetupEnvironment(_FakeEnvironment):
+        handles_setup_commands: bool = True
+
+    env = _SelfSetupEnvironment("self-setup")
+    manager = EnvironmentManager(
+        base_config=EnvironmentConfig(
+            workspace=tmp_path,
+            setup_commands=("export FOO=1",),
+        )
+    )
+    manager.register_instance(env, default=True)
+
+    res = manager.execute("echo run")
+    assert res.ok is True
+    assert env.start_count == 1
+    assert env.received_configs[0].setup_commands == ("export FOO=1",)
+    # 仅收到业务命令，未在 acquire() 中二次调用 setup_commands
+    assert [req.command for req in env.received_requests] == ["echo run"]

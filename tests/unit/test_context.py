@@ -161,3 +161,62 @@ def test_pinned_constraints_deduplicate_validate_and_forward_to_prepare() -> Non
 
     with pytest.raises(ValueError, match="non-empty"):
         ctx.pin_constraint("   ")
+
+
+def test_unpin_constraint_and_dynamic_build_messages_injection() -> None:
+    """build_messages() 应动态注入未呈现的置顶约束，且 unpin_constraint() 立即生效、不污染原历史。"""
+    ctx = ContextManager(system_prompt="base sys")
+    ctx.add_user("hello")
+
+    # 初始无置顶约束时 system 保持原样
+    assert ctx.build_messages()[0] == {"role": "system", "content": "base sys"}
+
+    # 会话中途新增置顶约束，下一轮 build_messages() 立即对模型可见且不改写 self._messages
+    ctx.pin_constraint("[memory:workspace/offline] Offline: always stay offline")
+    ctx.pin_constraint("[memory:user/style] Style: reply concisely")
+    built = ctx.build_messages()
+    assert "## Pinned Constraints (Must Follow)" in built[0]["content"]
+    assert "[memory:workspace/offline] Offline: always stay offline" in built[0]["content"]
+    assert "[memory:user/style] Style: reply concisely" in built[0]["content"]
+    assert ctx.messages[0] == {"role": "system", "content": "base sys"}
+
+    # 已出现在 system 中的约束不重复注入
+    already_in_sys = ContextManager(
+        system_prompt="base\n[memory:workspace/offline] Offline: always stay offline",
+        pinned_constraints=("[memory:workspace/offline] Offline: always stay offline",),
+    )
+    assert already_in_sys.build_messages()[0]["content"] == (
+        "base\n[memory:workspace/offline] Offline: always stay offline"
+    )
+
+    # 已出现在 [Compacted] 约束块中的约束不重复注入 system
+    compacted_ctx = ContextManager(
+        system_prompt="base",
+        pinned_constraints=("P0_RULE",),
+    )
+    compacted_ctx.add_user(
+        "[Compacted] Full transcript saved to: /tmp/x.json\n\n"
+        "## User Constraints & Directives (Must Follow)\n- P0_RULE"
+    )
+    assert compacted_ctx.build_messages()[0] == {"role": "system", "content": "base"}
+
+    # 无 system 消息时前置合成一条 system 约束消息（且不修改原始 messages）
+    no_sys = ContextManager(pinned_constraints=("NO_SYS_RULE",))
+    no_sys.add_user("ping")
+    no_sys_built = no_sys.build_messages()
+    assert no_sys_built[0]["role"] == "system"
+    assert "NO_SYS_RULE" in no_sys_built[0]["content"]
+    assert [m["role"] for m in no_sys.messages] == ["user"]
+
+    # unpin_constraint 支持精确移除、按前缀移除与幂等返回 False
+    assert ctx.unpin_constraint("   ") is False
+    assert ctx.unpin_constraint("nonexistent") is False
+    assert ctx.unpin_constraint("[memory:workspace/offline] Offline: always stay offline") is True
+    assert ctx.unpin_constraint("[memory:workspace/offline] Offline: always stay offline") is False
+    after_exact = ctx.build_messages()
+    assert "always stay offline" not in after_exact[0]["content"]
+    assert "reply concisely" in after_exact[0]["content"]
+
+    assert ctx.unpin_constraint("[memory:user/", prefix=True) is True
+    assert ctx.pinned_constraints == ()
+    assert ctx.build_messages()[0] == {"role": "system", "content": "base sys"}

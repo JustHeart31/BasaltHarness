@@ -162,6 +162,23 @@ class ContextManager:
         if cleaned not in self._pinned_constraints:
             self._pinned_constraints.append(cleaned)
 
+    def unpin_constraint(self, constraint: str, *, prefix: bool = False) -> bool:
+        """移除已登记的 P0 置顶约束（默认精确匹配，prefix=True 时按前缀移除），有移除时返回 True。"""
+        cleaned = constraint.strip()
+        if not cleaned:
+            return False
+        if not prefix:
+            try:
+                self._pinned_constraints.remove(cleaned)
+            except ValueError:
+                return False
+            return True
+        before = len(self._pinned_constraints)
+        self._pinned_constraints = [
+            item for item in self._pinned_constraints if not item.startswith(cleaned)
+        ]
+        return len(self._pinned_constraints) < before
+
     def add_message(self, message: Message) -> None:
         """向活跃消息列表追加一条消息。"""
         self._messages.append(message)
@@ -221,9 +238,53 @@ class ContextManager:
             pinned_constraints=self.pinned_constraints,
         )
 
+    def _missing_pinned_constraints(self, messages: Sequence[Message]) -> list[str]:
+        """筛选尚未出现在 system 消息或压缩/归档约束块中的活跃 P0 置顶约束。"""
+        if not self._pinned_constraints:
+            return []
+        existing_texts: list[str] = []
+        for msg in messages:
+            role = msg.get("role")
+            content = msg.get("content")
+            if not isinstance(content, str):
+                continue
+            if role == "system" or (
+                role == "user"
+                and (content.startswith("[Compacted]") or content.startswith("[Archived "))
+            ):
+                existing_texts.append(content)
+        return [
+            item
+            for item in self._pinned_constraints
+            if not any(item in text for text in existing_texts)
+        ]
+
     def build_messages(self) -> list[Message]:
-        """浅拷贝活跃消息字典，依次应用变换并返回本轮模型输入。"""
+        """浅拷贝活跃消息字典，动态注入未呈现的置顶约束，依次应用变换并返回本轮模型输入。"""
         working: list[Message] = [dict(msg) for msg in self._messages]
+
+        missing_pinned = self._missing_pinned_constraints(working)
+        if missing_pinned:
+            pinned_block = "## Pinned Constraints (Must Follow)\n" + "\n".join(
+                f"- {item}" for item in missing_pinned
+            )
+            first_system_idx = next(
+                (idx for idx, msg in enumerate(working) if msg.get("role") == "system"),
+                None,
+            )
+            if first_system_idx is not None:
+                existing_content = working[first_system_idx].get("content")
+                existing_text = existing_content if isinstance(existing_content, str) else ""
+                updated_content = (
+                    f"{existing_text}\n\n{pinned_block}" if existing_text.strip() else pinned_block
+                )
+                working[first_system_idx] = {
+                    **working[first_system_idx],
+                    "content": updated_content,
+                }
+            else:
+                working.insert(0, {"role": "system", "content": pinned_block})
+
         if not self._transforms:
             return working
 

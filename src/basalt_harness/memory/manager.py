@@ -191,6 +191,20 @@ class MemoryManager:
         """按需读取指定记忆的单个 L3 扩展文件内容。"""
         return self._store.read_extension(memory_id, extension_name, scope=scope)
 
+    def _find_meta_for_scope_priority(
+        self,
+        memory_id: str,
+        *,
+        scope: MemoryScope | None,
+    ) -> MemoryMeta | None:
+        """按与 store 一致的优先级（workspace 优先于 user）查找目标记忆的 L1 元数据。"""
+        scopes: tuple[MemoryScope, ...] = (scope,) if scope is not None else ("workspace", "user")
+        for current_scope in scopes:
+            for meta in self._store.list_metas(scope=current_scope):
+                if meta.id == memory_id:
+                    return meta
+        return None
+
     def save_extension(
         self,
         memory_id: str,
@@ -202,10 +216,9 @@ class MemoryManager:
         """向已有记忆写入或覆盖单个 L3 扩展文件，并同步更新 L1 检索索引。"""
         saved_path = self._store.save_extension(memory_id, extension_name, content, scope=scope)
         validated_id = validate_memory_id(memory_id)
-        for meta in self._store.list_metas(scope=scope):
-            if meta.id == validated_id:
-                self._retriever.index(meta)
-                break
+        target_meta = self._find_meta_for_scope_priority(validated_id, scope=scope)
+        if target_meta is not None:
+            self._retriever.index(target_meta)
         return saved_path
 
     def delete_extension(
@@ -219,10 +232,9 @@ class MemoryManager:
         deleted = self._store.delete_extension(memory_id, extension_name, scope=scope)
         if deleted:
             validated_id = validate_memory_id(memory_id)
-            for meta in self._store.list_metas(scope=scope):
-                if meta.id == validated_id:
-                    self._retriever.index(meta)
-                    break
+            target_meta = self._find_meta_for_scope_priority(validated_id, scope=scope)
+            if target_meta is not None:
+                self._retriever.index(target_meta)
         return deleted
 
     def search(

@@ -80,6 +80,10 @@ def test_compaction_config_validation() -> None:
 
     with pytest.raises(ValueError, match="tool_result_max_chars"):
         CompactionConfig(tool_result_max_chars=0)
+    with pytest.raises(ValueError, match="tool_result_preview_chars"):
+        CompactionConfig(tool_result_offload_min_chars=2_000, tool_result_preview_chars=2_000)
+    with pytest.raises(ValueError, match="tool_result_preview_chars"):
+        CompactionConfig(tool_result_offload_min_chars=2_000, tool_result_preview_chars=2_500)
     with pytest.raises(ValueError, match="max_preserved_directives"):
         CompactionConfig(max_preserved_directives=0)
     with pytest.raises(ValueError, match="max_directive_chars"):
@@ -481,3 +485,162 @@ def test_compact_history_hard_preserves_pinned_and_truncated_directives(tmp_path
     assert "MIDDLE_VERBOSE_LOG_" not in compacted_content
     assert "## Factual State Summary\n- Edited one file." in compacted_content
     assert "## Current User Request\ncurrent goal" in compacted_content
+
+
+def test_step1_parallel_medium_tool_results_fallback_offload(tmp_path: Path) -> None:
+    """并发多条中等 tool_result 均未超 offload_min_chars 但总长超预算时，兜底轮应降阈转存至预算内。"""
+    config = CompactionConfig(
+        transcript_dir=tmp_path / ".transcripts",
+        tool_result_max_chars=40_000,
+        tool_result_offload_min_chars=30_000,
+        tool_result_preview_chars=2_000,
+    )
+    tool_calls = [
+        {"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+        for i in range(8)
+    ]
+    messages: list[Message] = [
+        {"role": "user", "content": "parallel reads"},
+        {"role": "assistant", "content": None, "tool_calls": tool_calls},
+        *(_tool_result(f"c{i}", chr(ord("A") + i) * 25_000) for i in range(8)),
+    ]
+
+    offloaded, paths = apply_tool_result_budget(messages, config)
+    remaining_batch_chars = sum(len(str(m["content"])) for m in messages[2:])
+
+    assert offloaded >= 7
+    assert len(paths) == offloaded
+    assert remaining_batch_chars <= config.tool_result_max_chars
+    assert all(p.is_file() and len(p.read_text(encoding="utf-8")) == 25_000 for p in paths)
+
+
+def test_step3_micro_compact_skips_when_placeholder_would_inflate_context(tmp_path: Path) -> None:
+    """归档路径过深导致占位符不短于原文时，micro_compact 应跳过替换避免上下文反向膨胀。"""
+    deep_dir = tmp_path / ("very_deep_workspace_segment_" * 6) / ".transcripts"
+    config = CompactionConfig(
+        transcript_dir=deep_dir,
+        context_char_limit=200,
+        micro_keep_recent_read_results=0,
+        micro_min_result_chars=120,
+        micro_target_ratio=0.5,
+    )
+    original_tool_output = "X" * 160
+    messages: list[Message] = [
+        {"role": "user", "content": "check"},
+        _assistant_tool_call("c1"),
+        _tool_result("c1", original_tool_output),
+        {"role": "assistant", "content": "done " + ("Y" * 120)},
+    ]
+
+    chars_before = estimate_messages_chars(messages)
+    compacted_count, paths = micro_compact(messages, config)
+
+    assert compacted_count == 0
+    assert paths == []
+    assert messages[2]["content"] == original_tool_output
+    assert estimate_messages_chars(messages) == chars_before
+    assert not deep_dir.exists()
+
+
+def test_step4_receives_pre_micro_messages_when_triggered_after_step3(tmp_path: Path) -> None:
+    """Step 3 micro_compact 后若紧接触发 Step 4，摘要模型应看到原始工具结果而非占位符。"""
+    config = CompactionConfig(
+        transcript_dir=tmp_path / ".transcripts",
+        context_char_limit=600,
+        micro_keep_recent_read_results=0,
+        micro_min_result_chars=120,
+        micro_target_ratio=0.5,
+    )
+    compactor = ContextCompactor(config)
+    summary_model = _SummaryFakeModel([ModelResponse(content="- Verified FACT_SECRET_42.")])
+    fact_payload = "FACT_SECRET_42 " + ("D" * 320)
+
+    messages: list[Message] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "investigate bug"},
+        _assistant_tool_call("c1"),
+        _tool_result("c1", fact_payload),
+        {"role": "assistant", "content": "analysis notes: " + ("N" * 650)},
+        {"role": "user", "content": "continue"},
+    ]
+
+    report = compactor.prepare(
+        messages,
+        model=summary_model,
+        current_user_prompt="continue",
+    )
+
+    assert "micro_compact" in report.ran_steps
+    assert "compact_history" in report.ran_steps
+    assert len(summary_model.calls) == 1
+    summary_prompt = str(summary_model.calls[0][0][1]["content"])
+    assert "FACT_SECRET_42" in summary_prompt
+    assert "[Compacted tool result:" not in summary_prompt
+
+
+def test_step4_wave2_preserves_turn1_request_directive(tmp_path: Path) -> None:
+    """连续两波 Step 4 压缩时，第 1 轮在 Current User Request 中的指令应被第 2 波继承保留。"""
+    config = CompactionConfig(
+        transcript_dir=tmp_path / ".transcripts",
+        context_char_limit=220,
+    )
+    summary_model = _SummaryFakeModel(
+        [
+            ModelResponse(content="- Wave 1 summary."),
+            ModelResponse(content="- Wave 2 summary."),
+            ModelResponse(content="- Wave 3 summary."),
+        ]
+    )
+
+    # Wave 1：Turn 1 仅有一条 user 指令，落入 ## Current User Request
+    messages: list[Message] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "TURN1_RULE: never modify schema"},
+        {"role": "assistant", "content": "worked on turn 1 " + ("A" * 240)},
+    ]
+    did1, _ = compact_history(
+        messages,
+        config,
+        model=summary_model,
+        current_user_prompt="TURN1_RULE: never modify schema",
+    )
+    assert did1
+    assert "## Current User Request\nTURN1_RULE: never modify schema" in messages[1]["content"]
+
+    # Wave 2：进入 Turn 2，Wave 1 的 Current User Request 必须晋升到 User Constraints & Directives
+    messages.append({"role": "user", "content": "TURN2_TASK: write offline tests"})
+    messages.append({"role": "assistant", "content": "worked on turn 2 " + ("B" * 240)})
+    did2, _ = compact_history(
+        messages,
+        config,
+        model=summary_model,
+        current_user_prompt="TURN2_TASK: write offline tests",
+    )
+    assert did2
+    wave2_content = str(messages[1]["content"])
+    assert "## User Constraints & Directives (Must Follow)" in wave2_content
+    assert "- TURN1_RULE: never modify schema" in wave2_content
+    assert "## Current User Request\nTURN2_TASK: write offline tests" in wave2_content
+
+    # 验证占位符 `(no active user request recorded)` 不会被误继承为指令
+    no_req_messages: list[Message] = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "user",
+            "content": (
+                "[Compacted] Full transcript saved to: /tmp/w1.json\n\n"
+                "## Factual State Summary\n- Old work\n\n"
+                "## Current User Request\n(no active user request recorded)"
+            ),
+        },
+        {"role": "assistant", "content": "more work " + ("C" * 240)},
+        {"role": "user", "content": "real request"},
+    ]
+    did3, _ = compact_history(
+        no_req_messages,
+        config,
+        model=summary_model,
+        current_user_prompt="real request",
+    )
+    assert did3
+    assert "(no active user request recorded)" not in str(no_req_messages[1]["content"])

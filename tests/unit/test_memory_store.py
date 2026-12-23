@@ -933,3 +933,125 @@ def test_secret_detection_broad_patterns_tags_keywords_and_no_false_positives(
             )
         )
     assert not ws_dir.exists()
+
+
+def test_handwritten_markdown_enforces_physical_scope_and_valid_stem_id(tmp_path: Path) -> None:
+    """P1-17: 手写 .md 必须强制使用物理目录 scope 与合法文件名 stem，跳过非法文件名。"""
+    import json as json_mod
+
+    user_dir = tmp_path / "user_mem"
+    ws_dir = tmp_path / "ws_mem"
+    ws_dir.mkdir(parents=True)
+
+    # 伪造 frontmatter id 与 scope
+    (ws_dir / "real-stem.md").write_text(
+        "---\nid: spoofed-id\nscope: user\ntitle: Spoof attempt\n---\nBody line.\n",
+        encoding="utf-8",
+    )
+    # 非法文件名 stem 或大写后缀应被跳过，保证所有列出的 ID 均可 get()/delete()
+    (ws_dir / "Invalid Name!.md").write_text("# Bad name\nbody\n", encoding="utf-8")
+    (ws_dir / "UpperCase.md").write_text("# Upper\nbody\n", encoding="utf-8")
+    (ws_dir / "upper-ext.MD").write_text("# Upper ext\nbody\n", encoding="utf-8")
+
+    # 预先写入被篡改的 _index.json，验证会被自动纠正重建
+    (ws_dir / "_index.json").write_text(
+        json_mod.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "id": "spoofed-id",
+                        "file_stem": "real-stem",
+                        "title": "Stale",
+                        "kind": "fact",
+                        "scope": "user",
+                        "summary": "stale",
+                        "tags": [],
+                        "keywords": [],
+                        "pinned": False,
+                        "created_at": "",
+                        "updated_at": "",
+                        "extensions": [],
+                        "mtime_ns": 0,
+                        "size": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    store = MarkdownMemoryStore(user_dir=user_dir, workspace_dir=ws_dir)
+    metas = store.list_metas()
+    assert [(m.id, m.scope) for m in metas] == [("real-stem", "workspace")]
+    records = store.list_records()
+    assert [(r.id, r.scope) for r in records] == [("real-stem", "workspace")]
+
+    # 每个列出的 ID 都可通过 get() 与 delete() 正确解析
+    assert store.get("spoofed-id") is None
+    assert store.get("real-stem", scope="user") is None
+    loaded = store.get("real-stem", scope="workspace")
+    assert loaded is not None
+    assert loaded.id == "real-stem"
+    assert loaded.scope == "workspace"
+    assert store.delete("real-stem", scope="workspace") is True
+    assert store.list_metas() == ()
+
+
+def test_manager_save_and_delete_extension_index_same_scope_when_scope_is_none(
+    tmp_path: Path,
+) -> None:
+    """P1-17: scope=None 且 user(pinned) 与 workspace 同名时，save/delete_extension 应索引实际写入的 workspace。"""
+
+    class _ScopeRecordingRetriever:
+        def __init__(self) -> None:
+            self.indexed_metas: list[MemoryMeta] = []
+
+        def index(self, meta: MemoryMeta) -> None:
+            self.indexed_metas.append(meta)
+
+        def remove(self, memory_id: str, *, scope: MemoryScope) -> None:
+            del memory_id, scope
+
+        def search(
+            self,
+            query: str,
+            items: Sequence[MemoryMeta],
+            *,
+            limit: int = 5,
+        ) -> tuple[MemorySearchResult, ...]:
+            del query, items, limit
+            return ()
+
+    store = MarkdownMemoryStore(user_dir=tmp_path / "u", workspace_dir=tmp_path / "w")
+    retriever = _ScopeRecordingRetriever()
+    manager = MemoryManager(store=store, retriever=retriever)
+
+    manager.save(
+        memory_id="shared-id",
+        title="Pinned user copy",
+        content="User body.",
+        scope="user",
+        pinned=True,
+    )
+    manager.save(
+        memory_id="shared-id",
+        title="Unpinned workspace copy",
+        content="Workspace body.",
+        scope="workspace",
+        pinned=False,
+    )
+    retriever.indexed_metas.clear()
+
+    manager.save_extension("shared-id", "trace.log", "workspace extension body")
+    assert len(retriever.indexed_metas) == 1
+    saved_meta = retriever.indexed_metas[0]
+    assert saved_meta.scope == "workspace"
+    assert saved_meta.extensions == ("trace.log",)
+
+    retriever.indexed_metas.clear()
+    assert manager.delete_extension("shared-id", "trace.log") is True
+    assert len(retriever.indexed_metas) == 1
+    deleted_meta = retriever.indexed_metas[0]
+    assert deleted_meta.scope == "workspace"
+    assert deleted_meta.extensions == ()

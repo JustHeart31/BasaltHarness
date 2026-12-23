@@ -2,7 +2,9 @@
 
 import http.client
 import json
+import math
 import os
+import ssl
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -127,6 +129,13 @@ def _resolve_endpoint(base_url: str) -> str:
     return f"{cleaned}/chat/completions"
 
 
+def _is_non_retryable_ssl_error(exc: BaseException) -> bool:
+    """判断异常（含 URLError.reason 包装）是否为不可重试的证书校验失败。"""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    return isinstance(exc, error.URLError) and isinstance(exc.reason, ssl.SSLCertVerificationError)
+
+
 @dataclass(slots=True)
 class OpenAICompatModel:
     """通过 Python 标准库调用任意 OpenAI 兼容 `/chat/completions` 接口。"""
@@ -138,6 +147,16 @@ class OpenAICompatModel:
     max_retries: int = 2
     temperature: float | None = None
     user_agent: str = "basalt-harness/0.1.0"
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be a positive finite number")
+        if isinstance(self.max_retries, bool) or self.max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "OpenAICompatModel":
@@ -177,14 +196,17 @@ class OpenAICompatModel:
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ModelError(f"Unexpected response without choices: {data}")
-        message = choices[0].get("message")
+        first_choice = choices[0]
+        if not isinstance(first_choice, dict):
+            raise ModelError(f"Unexpected choice payload: {first_choice}")
+        message = first_choice.get("message")
         if not isinstance(message, dict):
-            raise ModelError(f"Unexpected choice message payload: {choices[0]}")
+            raise ModelError(f"Unexpected choice message payload: {first_choice}")
         usage = parse_openai_usage(data.get("usage"))
         return parse_openai_message(message, usage=usage, elapsed_seconds=elapsed)
 
     def _post_json(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """发送 POST JSON 请求，对限流与临时服务端异常做指数退避重试。"""
+        """发送 POST JSON 请求，对限流与临时网络/服务端异常做指数退避重试。"""
         endpoint = _resolve_endpoint(self.base_url)
         body = json.dumps(payload).encode("utf-8")
         headers = {
@@ -195,24 +217,46 @@ class OpenAICompatModel:
         }
 
         for attempt in range(self.max_retries + 1):
-            req = request.Request(endpoint, data=body, headers=headers, method="POST")
             try:
+                req = request.Request(endpoint, data=body, headers=headers, method="POST")
                 with request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                    raw = resp.read().decode("utf-8")
+                    raw_bytes = resp.read()
+                raw = raw_bytes.decode("utf-8")
                 parsed = json.loads(raw)
                 if not isinstance(parsed, dict):
                     raise ModelError(f"Expected JSON object response, got {type(parsed).__name__}")
                 return parsed
+            except ModelError:
+                raise
             except error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", errors="replace")
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                except OSError:
+                    err_body = ""
                 # 仅对限流（429）与服务端临时错误（5xx）重试；鉴权/参数错误直接抛出
                 retryable = exc.code in {429, 500, 502, 503, 504}
                 if not retryable or attempt == self.max_retries:
                     raise ModelError(f"HTTP {exc.code} from {endpoint}: {err_body}") from exc
-            except (error.URLError, http.client.HTTPException, TimeoutError) as exc:
+            except ssl.SSLCertVerificationError as exc:
+                raise ModelError(
+                    f"SSL certificate verification failed for {endpoint}: {exc}"
+                ) from exc
+            except error.URLError as exc:
+                if _is_non_retryable_ssl_error(exc):
+                    raise ModelError(
+                        f"SSL certificate verification failed for {endpoint}: {exc.reason}"
+                    ) from exc
                 if attempt == self.max_retries:
-                    reason = exc.reason if isinstance(exc, error.URLError) else exc
-                    raise ModelError(f"Request to {endpoint} failed: {reason}") from exc
+                    raise ModelError(f"Request to {endpoint} failed: {exc.reason}") from exc
+            except (http.client.HTTPException, OSError) as exc:
+                if attempt == self.max_retries:
+                    raise ModelError(f"Request to {endpoint} failed: {exc}") from exc
+            except UnicodeDecodeError as exc:
+                raise ModelError(f"Response from {endpoint} is not valid UTF-8: {exc}") from exc
+            except json.JSONDecodeError as exc:
+                raise ModelError(f"Response from {endpoint} is not valid JSON: {exc.msg}") from exc
+            except ValueError as exc:
+                raise ModelError(f"Invalid request to {endpoint}: {exc}") from exc
             time.sleep(2**attempt)
 
         raise ModelError(f"Request to {endpoint} failed after retries")
