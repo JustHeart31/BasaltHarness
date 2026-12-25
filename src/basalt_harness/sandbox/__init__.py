@@ -9,6 +9,16 @@ from basalt_harness.sandbox.base import (
     SandboxEnvironmentError,
     merge_environment_config,
 )
+from basalt_harness.sandbox.docker import (
+    ContainerSpec,
+    DockerBackend,
+    DockerBackendMode,
+    DockerCLIBackend,
+    DockerEnvironment,
+    DockerExecResult,
+    DockerSandboxConfig,
+    DockerSDKBackend,
+)
 from basalt_harness.sandbox.local import LocalEnvironment, build_sanitized_env
 from basalt_harness.sandbox.manager import EnvironmentManager
 from basalt_harness.sandbox.session import (
@@ -18,6 +28,14 @@ from basalt_harness.sandbox.session import (
 )
 
 __all__ = [
+    "ContainerSpec",
+    "DockerBackend",
+    "DockerBackendMode",
+    "DockerCLIBackend",
+    "DockerEnvironment",
+    "DockerExecResult",
+    "DockerSDKBackend",
+    "DockerSandboxConfig",
     "EnvironmentConfig",
     "EnvironmentFactory",
     "EnvironmentManager",

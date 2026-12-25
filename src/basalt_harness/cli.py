@@ -21,6 +21,8 @@ from basalt_harness.memory.manager import MemoryManager, resolve_memory_slash_co
 from basalt_harness.memory.store import MarkdownMemoryStore
 from basalt_harness.models.openai_compat import ModelError, OpenAICompatModel
 from basalt_harness.sandbox import (
+    DockerEnvironment,
+    DockerSandboxConfig,
     EnvironmentConfig,
     EnvironmentManager,
     LocalEnvironment,
@@ -118,9 +120,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--env",
-        choices=("session", "local"),
+        choices=("session", "local", "docker"),
         default="session",
-        help="主 Agent 的 Shell 执行模式：session 为有状态持久终端（默认），local 为无状态子进程。",
+        help="主 Agent 的 Shell 执行模式：session 为有状态持久终端（默认），local 为无状态子进程，docker 为容器沙箱。",
+    )
+    parser.add_argument(
+        "--docker-image",
+        default="python:3.12-slim",
+        help="使用 --env docker 时的容器镜像（默认 python:3.12-slim）。",
+    )
+    parser.add_argument(
+        "--docker-runtime",
+        default=None,
+        help="使用 --env docker 时指定的 OCI Runtime（例如 runsc 启用 gVisor 强隔离）。",
+    )
+    parser.add_argument(
+        "--allow-network",
+        action="store_true",
+        help="容器沙箱模式允许访问网络（默认禁网 --network=none）。",
+    )
+    parser.add_argument(
+        "--read-only-workspace",
+        action="store_true",
+        help="以只读模式挂载工作区进入容器沙箱。",
     )
     parser.add_argument(
         "--color",
@@ -213,7 +235,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             post_tool=[OutputFormatPostToolHook(max_chars=compactor_tool_ceiling)],
             stop=[TodoStopHook(todo_store)],
         )
-        environment_manager = EnvironmentManager(base_config=EnvironmentConfig(workspace=workspace))
+        docker_sandbox_config = DockerSandboxConfig(
+            image=str(args.docker_image),
+            runtime=str(args.docker_runtime) if args.docker_runtime else None,
+        )
+        environment_manager = EnvironmentManager(
+            base_config=EnvironmentConfig(
+                workspace=workspace,
+                allow_network=bool(args.allow_network),
+                read_only_workspace=bool(args.read_only_workspace),
+            )
+        )
         environment_manager.register_factory(
             "session",
             SessionLocalEnvironment,
@@ -224,12 +256,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             LocalEnvironment,
             default=(args.env == "local"),
         )
+        environment_manager.register_factory(
+            "docker",
+            lambda: DockerEnvironment(docker_sandbox_config),
+            default=(args.env == "docker"),
+        )
     except (WorkspaceError, ValueError, OSError) as exc:
         display.render_error(str(exc))
         return 1
 
     with environment_manager:
         try:
+            # docker 模式下子 Agent 同样保持在容器沙箱内；session 模式下子 Agent 走无状态 local 避免污染主终端
+            subagent_env_name = "docker" if args.env == "docker" else "local"
             subagent_runner: SubagentRunner | None = None
             if not args.no_subagent:
                 subagent_runner = SubagentRunner(
@@ -242,8 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     transcript_dir=workspace / ".transcripts",
                     compaction_config=compaction_config,
                     environment_manager=environment_manager,
-                    # 子 Agent 固定走无状态 local，避免 cd/export 污染主 Agent 的有状态终端
-                    environment_name="local",
+                    environment_name=subagent_env_name,
                     max_tool_output_chars=compactor_tool_ceiling,
                 )
             tool_handler = create_default_tool_handler(
@@ -257,18 +295,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_tool_output_chars=compactor_tool_ceiling,
             )
             compactor = ContextCompactor(compaction_config)
-            session_note = (
-                "\nThe bash tool runs in a persistent shell session: working directory (cd) "
-                "and exported environment variables persist across calls."
-                if args.env == "session"
-                else ""
-            )
+            if args.env == "session":
+                env_note = (
+                    "\nThe bash tool runs in a persistent shell session: working directory (cd) "
+                    "and exported environment variables persist across calls."
+                )
+            elif args.env == "docker":
+                env_note = (
+                    f"\nThe bash tool runs inside an isolated Docker container "
+                    f"(image={docker_sandbox_config.image}, workdir={docker_sandbox_config.container_workdir})."
+                )
+            else:
+                env_note = ""
             agent = BasaltAgent(
                 model=model,
                 system_prompt=(
                     DEFAULT_SYSTEM_PROMPT
                     + "\nBash and file tools share the workspace root. Use relative paths from there."
-                    + session_note
+                    + env_note
                 ),
                 tool_handler=tool_handler,
                 skill_loader=active_skill_loader,

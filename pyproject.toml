@@ -20,6 +20,9 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.11",
 ]
+docker = [
+    "docker>=7.0",
+]
 
 [project.scripts]
 basalt = "basalt_harness.cli:main"

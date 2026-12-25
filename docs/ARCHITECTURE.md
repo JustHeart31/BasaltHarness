@@ -45,7 +45,7 @@ BasaltHarness 是一个智能体运行框架（Agent Harness）。模型可以�
 | [memory/](../src/basalt_harness/memory/) | 提供双阈值压缩、文件化上下文、轨迹指标，以及三层渐进式长期记忆（L1 `_index.json` 元数据、L2 Markdown 正文、L3 独立扩展目录、`MemoryManager` 与记忆工具集）。 |
 | [events.py](../src/basalt_harness/events.py)、[display.py](../src/basalt_harness/display.py) | 主循环发出结构化事件，`TerminalDisplay` 订阅并展示运行进度。其他界面可实现 `EventHandler`。 |
 | [subagent.py](../src/basalt_harness/subagent.py) | 提供同步 Subagent 委派（`SubagentProfile`、`SubagentRunner`、`RunSubagentTool`），隔离上下文与待办、继承安全 Hook 并归档 `.transcripts/subagent_*.json`。 |
-| [sandbox/](../src/basalt_harness/sandbox/) | 提供统一执行环境协议（`ExecutionEnvironment`）、多环境管理器（`EnvironmentManager`）、无状态本机后端（`LocalEnvironment`）与有状态终端后端（`ShellSession`、`ShellSessionManager`、`SessionLocalEnvironment`）。 |
+| [sandbox/](../src/basalt_harness/sandbox/) | 提供统一执行环境协议（`ExecutionEnvironment`）、多环境管理器（`EnvironmentManager`）、无状态本机后端（`LocalEnvironment`）、有状态终端后端（`ShellSession`、`ShellSessionManager`、`SessionLocalEnvironment`）与容器沙箱后端（`DockerEnvironment`、`DockerSandboxConfig`，支持 SDK/CLI 双驱动与 gVisor `runtime` 切换）。 |
 | [workspace.py](../src/basalt_harness/workspace.py) | 统一工作区路径边界、通用文件快照 / Diff / 回滚，以及 `worktree` / `copy` 隔离副本与合回。 |
 
 ## 工作区与回滚
