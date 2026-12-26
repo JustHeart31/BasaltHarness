@@ -21,6 +21,15 @@ from basalt_harness.sandbox.docker import (
 )
 from basalt_harness.sandbox.local import LocalEnvironment, build_sanitized_env
 from basalt_harness.sandbox.manager import EnvironmentManager
+from basalt_harness.sandbox.runc import (
+    RuncBackend,
+    RuncCLIBackend,
+    RuncEnvironment,
+    RuncExecResult,
+    RuncSandboxConfig,
+    build_default_seccomp_profile,
+    build_oci_spec,
+)
 from basalt_harness.sandbox.session import (
     SessionLocalEnvironment,
     ShellSession,
@@ -43,10 +52,17 @@ __all__ = [
     "ExecutionRequest",
     "ExecutionResult",
     "LocalEnvironment",
+    "RuncBackend",
+    "RuncCLIBackend",
+    "RuncEnvironment",
+    "RuncExecResult",
+    "RuncSandboxConfig",
     "SandboxEnvironmentError",
     "SessionLocalEnvironment",
     "ShellSession",
     "ShellSessionManager",
+    "build_default_seccomp_profile",
+    "build_oci_spec",
     "build_sanitized_env",
     "merge_environment_config",
 ]

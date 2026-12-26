@@ -26,6 +26,8 @@ from basalt_harness.sandbox import (
     EnvironmentConfig,
     EnvironmentManager,
     LocalEnvironment,
+    RuncEnvironment,
+    RuncSandboxConfig,
     SessionLocalEnvironment,
 )
 from basalt_harness.skills import SkillLoader, resolve_skill_slash_command
@@ -120,9 +122,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--env",
-        choices=("session", "local", "docker"),
+        choices=("session", "local", "docker", "runc"),
         default="session",
-        help="主 Agent 的 Shell 执行模式：session 为有状态持久终端（默认），local 为无状态子进程，docker 为容器沙箱。",
+        help=(
+            "主 Agent 的 Shell 执行模式：session 为有状态持久终端（默认），"
+            "local 为无状态子进程，docker 为 Docker 容器沙箱，runc 为 OCI/runc 沙箱。"
+        ),
     )
     parser.add_argument(
         "--docker-image",
@@ -133,6 +138,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--docker-runtime",
         default=None,
         help="使用 --env docker 时指定的 OCI Runtime（例如 runsc 启用 gVisor 强隔离）。",
+    )
+    parser.add_argument(
+        "--runc-rootfs",
+        type=Path,
+        default=None,
+        help="使用 --env runc 时指定的 OCI 容器 rootfs 目录路径。",
+    )
+    parser.add_argument(
+        "--runc-rootful",
+        action="store_true",
+        help="使用 --env runc 时切换为 rootful 模式并默认启用 cgroups（默认 rootless）。",
     )
     parser.add_argument(
         "--allow-network",
@@ -194,6 +210,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             display.render_error(f"--cwd path is not a directory: {workspace}")
             return 1
 
+    runc_rootfs: Path | None = None
+    if args.runc_rootfs is not None:
+        try:
+            runc_rootfs = args.runc_rootfs.expanduser().resolve()
+        except OSError as exc:
+            display.render_error(f"Invalid --runc-rootfs path: {exc}")
+            return 1
+    if args.env == "runc":
+        if runc_rootfs is None:
+            display.render_error("--runc-rootfs is required when --env runc is selected.")
+            return 1
+        if not runc_rootfs.exists():
+            display.render_error(f"--runc-rootfs directory does not exist: {runc_rootfs}")
+            return 1
+        if not runc_rootfs.is_dir():
+            display.render_error(f"--runc-rootfs path is not a directory: {runc_rootfs}")
+            return 1
+
     try:
         model = OpenAICompatModel.from_env(_model_environment())
     except (ModelError, ValueError, OSError) as exc:
@@ -239,6 +273,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             image=str(args.docker_image),
             runtime=str(args.docker_runtime) if args.docker_runtime else None,
         )
+        runc_sandbox_config = RuncSandboxConfig(
+            rootfs=runc_rootfs,
+            rootless=not bool(args.runc_rootful),
+        )
         environment_manager = EnvironmentManager(
             base_config=EnvironmentConfig(
                 workspace=workspace,
@@ -261,14 +299,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             lambda: DockerEnvironment(docker_sandbox_config),
             default=(args.env == "docker"),
         )
+        environment_manager.register_factory(
+            "runc",
+            lambda: RuncEnvironment(runc_sandbox_config),
+            default=(args.env == "runc"),
+        )
     except (WorkspaceError, ValueError, OSError) as exc:
         display.render_error(str(exc))
         return 1
 
     with environment_manager:
         try:
-            # docker 模式下子 Agent 同样保持在容器沙箱内；session 模式下子 Agent 走无状态 local 避免污染主终端
-            subagent_env_name = "docker" if args.env == "docker" else "local"
+            # 容器沙箱模式下子 Agent 同样保持在同一沙箱内；session 模式下子 Agent 走无状态 local 避免污染主终端
+            subagent_env_name = str(args.env) if args.env in {"docker", "runc"} else "local"
             subagent_runner: SubagentRunner | None = None
             if not args.no_subagent:
                 subagent_runner = SubagentRunner(
@@ -304,6 +347,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 env_note = (
                     f"\nThe bash tool runs inside an isolated Docker container "
                     f"(image={docker_sandbox_config.image}, workdir={docker_sandbox_config.container_workdir})."
+                )
+            elif args.env == "runc":
+                env_note = (
+                    f"\nThe bash tool runs inside an isolated OCI/runc container "
+                    f"(rootfs={runc_rootfs}, workdir={runc_sandbox_config.container_workdir}, "
+                    f"rootless={runc_sandbox_config.rootless})."
                 )
             else:
                 env_note = ""
